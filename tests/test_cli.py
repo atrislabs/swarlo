@@ -311,6 +311,18 @@ def test_assign_conflict_exits(monkeypatch, tmp_path):
         cli.main()
 
 
+def test_assign_explains_human_operator_requirement(monkeypatch, tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))
+    monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
+    monkeypatch.setattr(cli, "_request", lambda *a, **k: (403, {"detail": "Human operator required"}))
+    monkeypatch.setattr(sys, "argv", [
+        "swarlo", "assign", "general", "task:1", "executor", "do it",
+    ])
+
+    with pytest.raises(SystemExit, match=r"Only a human operator can assign a task.*swarlo post"):
+        cli.main()
+
 def test_touch_uses_saved_runtime(monkeypatch, tmp_path, capsys):
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))
