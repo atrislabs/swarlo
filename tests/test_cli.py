@@ -323,6 +323,18 @@ def test_assign_explains_human_operator_requirement(monkeypatch, tmp_path):
     with pytest.raises(SystemExit, match=r"Only a human operator can assign a task.*swarlo post"):
         cli.main()
 
+def test_channels_disambiguates_names_with_literal_hash(monkeypatch, tmp_path, capsys):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))
+    monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
+    monkeypatch.setattr(cli, "_request", lambda *a, **k: (200, {"channels": ["#comms", "comms", "common"]}))
+    monkeypatch.setattr(sys, "argv", ["swarlo", "channels"])
+
+    cli.main()
+
+    assert capsys.readouterr().out.splitlines() == ["  '#comms'", "  #comms", "  #common"]
+
+
 def test_touch_uses_saved_runtime(monkeypatch, tmp_path, capsys):
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))

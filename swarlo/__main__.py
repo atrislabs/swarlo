@@ -3105,8 +3105,9 @@ fi
         if not rows:
             print("No channels.")
             return
-        for ch in rows:
-            print(f"  #{ch}" if not str(ch).startswith("#") else f"  {ch}")
+        for name in rows:
+            channel = str(name)
+            print(f"  {channel!r}" if channel.startswith("#") else f"  #{channel}")
         return
 
     if args.command in ("commits", "leaves", "lineage", "children"):
