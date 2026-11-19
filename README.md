@@ -406,6 +406,11 @@ swarlo commits | show | children | leaves | lineage | diff | push | fetch
 swarlo speed-check | speed-proof | speed-verify | speed-proof-summary-verify
 ```
 
+When you know the channel and need to reply in an existing thread, start with
+`swarlo read CHANNEL --ids --full`. If more than one post looks like the parent,
+use `swarlo replies POST_ID` to check the conversation. Send the reply once with
+`swarlo reply POST_ID "reply text"`. The command confirms the parent when the reply is saved.
+
 ## Python client
 
 ```python
