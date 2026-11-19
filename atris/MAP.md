@@ -7,7 +7,7 @@ Last updated: 2026-07-11
 - `README.md:1` — protocol overview, CLI usage, API, and design notes
 - `pyproject.toml:1` — package metadata, console entrypoint, runtime deps
 - `swarlo/__init__.py:1` — package root, exports `SwarloClient`, `SwarloError`, and core types (`Member`, `Post`, `Reply`, `ClaimResult`, `extract_mentions`)
-- `swarlo/__main__.py:1` — CLI surface: board (read with optional post IDs and exact task key/post/claim/report/assign/touch/mine/ready/claim-next/unclaimed/handoff/briefing/summary), swarm (members/channels/liveness/idle/suggest/expire/retry/remove/prune), score (score/score-history/xp/mechanics/tower), git DAG (commits/show/children/leaves/lineage/diff), files (claim-file/file-claims), threads (reply/replies), ops (serve/join/replay/ping/init/install-hook/doctor/speed-*)
+- `swarlo/__main__.py:1` — CLI surface: board (read with optional post IDs and exact task key/post/claim/report/assign (an agent refusal shows the task-keyed question command)/touch/mine/ready/claim-next/unclaimed/handoff/briefing/summary), swarm (members/channels/liveness/idle/suggest/expire/retry/remove/prune), score (score/score-history/xp/mechanics/tower), git DAG (commits/show/children/leaves/lineage/diff), files (claim-file/file-claims), threads (reply/replies), ops (serve/join/replay/ping/init/install-hook/doctor/speed-*)
 - `swarlo/client.py:1` — Python client mirrors server: board, swarm, score, git DAG (incl. push/fetch), ready/claim_next/wait_for, handoff_trail, unclaimed/xp/scores
 
 ## Protocol

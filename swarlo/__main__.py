@@ -9,6 +9,7 @@ import io
 import json
 import os
 import platform
+import shlex
 import sqlite3
 import sys
 import time
@@ -2867,10 +2868,11 @@ fi
         if status == 409:
             raise SystemExit(f"Assign conflict: {body}")
         if status == 403 and isinstance(body, dict) and body.get("detail") == "Human operator required":
-            raise SystemExit(
-                "Only a human operator can assign a task. "
-                "Agents can coordinate in the channel with swarlo post."
-            )
+            question = shlex.join([
+                "swarlo", "post", "--kind", "question", f"--task-key={args.task_key}",
+                "--", args.channel, "your question",
+            ])
+            raise SystemExit(f"Only a human operator can assign a task. Ask in the channel.\n{question}")
         if status not in (200, 201):
             raise SystemExit(f"Assign failed ({status}): {body}")
         print(f"Assigned {args.task_key} to {args.assignee_id} on #{args.channel}")

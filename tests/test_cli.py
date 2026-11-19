@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import shlex
 import sqlite3
 import sys
 import tomllib
@@ -317,11 +318,15 @@ def test_assign_explains_human_operator_requirement(monkeypatch, tmp_path):
     monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
     monkeypatch.setattr(cli, "_request", lambda *a, **k: (403, {"detail": "Human operator required"}))
     monkeypatch.setattr(sys, "argv", [
-        "swarlo", "assign", "general", "task:1", "executor", "do it",
+        "swarlo", "assign", "#ops lane", "task:1 & review", "executor", "do it",
     ])
 
-    with pytest.raises(SystemExit, match=r"Only a human operator can assign a task.*swarlo post"):
+    with pytest.raises(SystemExit, match="Only a human operator can assign a task") as failure:
         cli.main()
+    command = str(failure.value).splitlines()[1]
+    assert shlex.split(command) == [
+        "swarlo", "post", "--kind", "question", "--task-key=task:1 & review", "--", "#ops lane", "your question",
+    ]
 
 def test_channels_disambiguates_names_with_literal_hash(monkeypatch, tmp_path, capsys):
     config_path = tmp_path / "config.json"
