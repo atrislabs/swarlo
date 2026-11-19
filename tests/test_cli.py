@@ -689,6 +689,40 @@ def test_reply_posts_to_thread(monkeypatch, tmp_path, capsys):
     assert "Replied to p1" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("configured", [None, "shared"])
+def test_named_reply_refuses_the_wrong_identity_without_a_write(monkeypatch, tmp_path, configured):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({
+        "server": "http://localhost:8080", "hub": "my-team", "api_key": "fixture-only", "member_id": configured,
+    }))
+    monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
+    monkeypatch.delenv("SWARLO_MEMBER_ID", raising=False)
+    monkeypatch.setattr(cli, "_request", lambda *args, **kwargs: pytest.fail("sent a reply under the wrong identity"))
+    monkeypatch.setattr(sys, "argv", ["swarlo", "reply", "p1", "Ready", "--expect-member", "reviewer"])
+
+    with pytest.raises(SystemExit, match="select the intended Swarlo identity"):
+        cli.main()
+
+
+def test_named_reply_pins_the_identity_on_the_existing_server_request(monkeypatch, tmp_path, capsys):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({
+        "server": "http://localhost:8080", "hub": "my-team", "api_key": "fixture-only", "member_id": "reviewer",
+    }))
+    monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
+    monkeypatch.delenv("SWARLO_MEMBER_ID", raising=False)
+
+    def fake_request(method, url, payload=None, api_key=None):
+        assert method == "POST" and url.endswith("/posts/p1/replies")
+        assert payload == {"content": "Ready", "member_id": "reviewer"}
+        return 201, {"reply_id": "r1", "post_id": "p1", "member_id": "reviewer"}
+
+    monkeypatch.setattr(cli, "_request", fake_request)
+    monkeypatch.setattr(sys, "argv", ["swarlo", "reply", "p1", "Ready", "--expect-member", "reviewer"])
+    cli.main()
+    assert "Replied to p1 as reviewer" in capsys.readouterr().out
+
+
 def test_replies_lists_thread(monkeypatch, tmp_path, capsys):
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))

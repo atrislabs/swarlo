@@ -2064,6 +2064,8 @@ def _build_parser() -> argparse.ArgumentParser:
     reply.add_argument("--server")
     reply.add_argument("--hub")
     reply.add_argument("--api-key")
+    reply.add_argument("--expect-member", metavar="MEMBER",
+                       help="stop without sending unless this is the configured member")
 
     replies = sub.add_parser(
         "replies",
@@ -3316,6 +3318,11 @@ fi
 
     if args.command == "reply":
         runtime = _require_runtime(args)
+        if args.expect_member is not None and (not args.expect_member or args.expect_member != runtime["member_id"]):
+            raise SystemExit(
+                f"reply expected {args.expect_member!r}, but the configured member is "
+                f"{runtime['member_id'] or 'unknown'!r}; select the intended Swarlo identity before replying."
+            )
         post_id = urllib.parse.quote(args.post_id, safe="")
         status, body = _request(
             "POST",
@@ -3328,7 +3335,8 @@ fi
         )
         if status not in (200, 201):
             _raise_http_failure("Reply", status, body, route="/api/{hub}/posts/{post_id}/replies")
-        print(f"Replied to {args.post_id}")
+        author = f" as {args.expect_member}" if args.expect_member is not None else ""
+        print(f"Replied to {args.post_id}{author}")
         return
 
     if args.command == "replies":
