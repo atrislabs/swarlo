@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+from urllib.parse import quote, urlencode
 import urllib.request
 from typing import Optional
 
@@ -132,9 +133,16 @@ class SwarloClient:
         result = self._request("GET", f"/api/{self.hub}/summary?limit={limit}")
         return result.get("summary", "")
 
-    def read(self, channel: str = "general", limit: int = 10) -> list[dict]:
-        """Read recent posts from a channel."""
-        result = self._request("GET", f"/api/{self.hub}/channels/{channel}/posts?limit={limit}")
+    def read(self, channel: str = "general", limit: int = 10, *,
+             task_key: str | None = None) -> list[dict]:
+        """Read recent channel posts, optionally for an exact task key."""
+        query: dict[str, str | int] = {"limit": limit}
+        if task_key is not None:
+            query["task_key"] = task_key
+        path = f"/api/{self.hub}/channels/{quote(channel, safe='')}/posts"
+        result = self._request("GET", f"{path}?{urlencode(query)}")
+        if task_key is not None and result.get("task_key") != task_key:
+            raise SwarloError(501, {"detail": "This Swarlo hub does not support reading by task key yet."})
         return result.get("posts", [])
 
     def replay(self, since: str, channel: str | None = None, limit: int = 200) -> list[dict]:
@@ -201,7 +209,7 @@ class SwarloClient:
             body["depends_on"] = depends_on
         if priority:
             body["priority"] = priority
-        return self._request("POST", f"/api/{self.hub}/channels/{channel}/posts", body)
+        return self._request("POST", f"/api/{self.hub}/channels/{quote(channel, safe='')}/posts", body)
 
     def claim(self, channel: str, task_key: str, content: str,
               depends_on: list[str] | None = None) -> dict:

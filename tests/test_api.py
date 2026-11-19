@@ -261,6 +261,45 @@ class TestChannels:
 
 
 class TestPosts:
+    def test_read_filters_exact_task_key_before_the_channel_limit(self, client, fresh_backend):
+        auth = _auth(_register(client))
+        key = "repair/alpha & review"
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        seeds = [
+            ("review-old", "atris", "general", key, 0),
+            ("review-new", "atris", "general", key, 1),
+            ("different-channel", "atris", "elsewhere", key, 90),
+            ("different-hub", "elsewhere", "general", key, 91),
+            ("similar-key", "atris", "general", key + " extra", 92),
+        ]
+        seeds.extend((f"noise-{i}", "atris", "general", f"noise-{i}", 2 + i) for i in range(55))
+        fresh_backend.conn.executemany(
+            "INSERT INTO posts (post_id, hub_id, channel, member_id, member_name, member_type, content, "
+            "task_key, created_at) VALUES (?, ?, ?, 'agent-1', 'Hugo', 'agent', ?, ?, ?)",
+            [(pid, hub, channel, pid, task, (start + timedelta(seconds=offset)).isoformat())
+             for pid, hub, channel, task, offset in seeds],
+        )
+        fresh_backend.conn.commit()
+        reply = client.post("/api/atris/posts/review-new/replies", headers=auth, json={"content": "Ready for review"})
+        assert reply.status_code == 201
+
+        path = "/api/atris/channels/general/posts"
+        latest = client.get(path, headers=auth, params={"limit": 100}).json()
+        assert "task_key" not in latest
+        assert latest["count"] == 50
+        assert "review-new" not in {post["post_id"] for post in latest["posts"]}
+
+        filtered = client.get(path, headers=auth, params={"task_key": key, "limit": 2})
+        assert filtered.status_code == 200
+        assert filtered.json()["task_key"] == key
+        assert [post["post_id"] for post in filtered.json()["posts"]] == ["review-new", "review-old"]
+        assert filtered.json()["posts"][0]["replies"][0]["content"] == "Ready for review"
+
+        limited = client.get(path, headers=auth, params={"task_key": key, "limit": 1}).json()
+        assert [post["post_id"] for post in limited["posts"]] == ["review-new"]
+        empty = client.get(path, headers=auth, params={"task_key": "missing"}).json()
+        assert empty["task_key"] == "missing" and empty["posts"] == []
+
     def test_create_and_read(self, client):
         key = _register(client)
         h = _auth(key)

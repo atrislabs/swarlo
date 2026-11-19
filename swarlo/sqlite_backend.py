@@ -558,18 +558,20 @@ class SQLiteBackend(SwarloBackend):
         return sorted(set(DEFAULT_CHANNELS) | active)
 
     async def read_channel(self, hub_id: str, channel: str, limit: int = 10,
-                           include_replies: bool = True) -> list[Post]:
-        """Read recent posts on a channel.
+                           include_replies: bool = True, *, task_key: Optional[str] = None) -> list[Post]:
+        """Read recent posts on a channel, optionally filtered by exact task key.
 
         When include_replies is True (default), eagerly batch-loads replies
         for the returned posts in a single extra query so threads don't die
         on arrival. Replies are attached to each Post via the .replies field
         as a list of dicts (chronological order).
         """
-        rows = self.conn.execute(
-            "SELECT * FROM posts WHERE hub_id = ? AND channel = ? ORDER BY created_at DESC LIMIT ?",
-            (hub_id, channel, limit),
-        ).fetchall()
+        sql = "SELECT * FROM posts WHERE hub_id = ? AND channel = ?"
+        params = (hub_id, channel)
+        if task_key is not None:
+            sql += " AND task_key = ?"
+            params += (task_key,)
+        rows = self.conn.execute(sql + " ORDER BY created_at DESC LIMIT ?", (*params, limit)).fetchall()
         posts = [self._row_to_post(r) for r in rows]
         if include_replies and posts:
             self._attach_replies(hub_id, posts)

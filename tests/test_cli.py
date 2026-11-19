@@ -750,6 +750,32 @@ def test_read_prints_posts(monkeypatch, tmp_path, capsys, show_ids):
     assert capsys.readouterr().out.strip() == expected
 
 
+@pytest.mark.parametrize("supports_task_key", [True, False])
+def test_read_by_task_key_requires_confirmed_filter(monkeypatch, tmp_path, capsys, supports_task_key):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))
+    monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
+    key = "task:1 & review"
+
+    def fake_request(method, url, payload=None, api_key=None):
+        assert url == "http://localhost:8080/api/my-team/channels/ops%20lane/posts?limit=10&task_key=task%3A1+%26+review"
+        payload = {"posts": [{"post_id": "post-123", "kind": "message", "task_key": key,
+                              "member_name": "Hugo", "content": "Ready for review"}]}
+        if supports_task_key:
+            payload["task_key"] = key
+        return 200, payload
+
+    monkeypatch.setattr(cli, "_request", fake_request)
+    monkeypatch.setattr(sys, "argv", ["swarlo", "read", "ops lane", "--task-key", key, "--ids"])
+    if supports_task_key:
+        cli.main()
+        assert "[post-123]" in capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit, match="does not support reading by task key"):
+            cli.main()
+        assert capsys.readouterr().out == ""
+
+
 def test_score_prints_xp_leader(monkeypatch, tmp_path, capsys):
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))

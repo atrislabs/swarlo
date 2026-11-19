@@ -1605,6 +1605,7 @@ def _build_parser() -> argparse.ArgumentParser:
     read.add_argument("--full", action="store_true",
                       help="Show full post body instead of 500-char preview")
     read.add_argument("--ids", action="store_true", help="Show post IDs for threaded replies")
+    read.add_argument("--task-key", help="Show only posts for this exact task key")
     read.add_argument("--server")
     read.add_argument("--hub")
     read.add_argument("--api-key")
@@ -2726,13 +2727,18 @@ fi
     if args.command == "read":
         runtime = _require_runtime(args)
         channel = urllib.parse.quote(args.channel, safe="")
+        query = {"limit": args.limit}
+        if args.task_key is not None:
+            query["task_key"] = args.task_key
         status, body = _request(
             "GET",
-            f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/{channel}/posts?limit={args.limit}",
+            f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/{channel}/posts?{urllib.parse.urlencode(query)}",
             api_key=runtime["api_key"],
         )
         if status != 200:
             raise SystemExit(f"Read failed ({status}): {body}")
+        if args.task_key is not None and body.get("task_key") != args.task_key:
+            raise SystemExit("This Swarlo hub does not support reading by task key yet.")
         _print_posts(body.get("posts", []), full=args.full, show_ids=args.ids)
         return
 

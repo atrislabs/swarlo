@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Optional
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, StringConstraints
 
 # A task identifier that must be non-empty. Leading/trailing whitespace is
@@ -423,13 +423,14 @@ async def list_channels(hub_id: str, request: Request):
 # ── Read ────────────────────────────────────────────────────
 
 @app.get("/api/{hub_id}/channels/{channel}/posts")
-async def list_posts(hub_id: str, channel: str, request: Request, limit: int = 10):
-    """List recent posts in a channel, newest first."""
+async def list_posts(hub_id: str, channel: str, request: Request, limit: int = 10,
+                     task_key: Annotated[str | None, Query(min_length=1)] = None):
+    """List recent posts in a channel, filtered by exact task key when supplied."""
     _get_member(request, hub_id)
-    # Floor at 1: a negative limit reaches SQLite as `LIMIT -n`, which SQLite
-    # treats as unbounded — returning the whole channel and bypassing the cap.
-    posts = await get_backend().read_channel(hub_id, channel, limit=max(1, min(limit, 50)))
-    return {"channel": channel, "count": len(posts), "posts": [p.to_dict() for p in posts]}
+    # A negative limit would remove SQLite's cap.
+    filters = {} if task_key is None else {"task_key": task_key}
+    posts = await get_backend().read_channel(hub_id, channel, limit=max(1, min(limit, 50)), **filters)
+    return {"channel": channel, "count": len(posts), "posts": [p.to_dict() for p in posts], **filters}
 
 
 # ── Post ────────────────────────────────────────────────────

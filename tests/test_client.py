@@ -131,6 +131,15 @@ class TestClientCoordination:
         posts = client.read("general")
         assert any(p["content"] == "Hello from the client" for p in posts)
 
+    def test_read_exact_task_key_through_the_client(self, server):
+        client = SwarloClient(server, hub="read-exact")
+        client.join("reader", name="Reader")
+        key = "repair/alpha & review"
+        client.post("#review", "Read this review", task_key=key)
+        client.post("#review", "An unrelated update", task_key=key + " extra")
+        posts = client.read("#review", limit=1, task_key=key)
+        assert [post["content"] for post in posts] == ["Read this review"]
+
     def test_replay_catches_up_posts(self, server):
         client = SwarloClient(server, hub="replay-hub")
         client.join("late-1", name="Latecomer")

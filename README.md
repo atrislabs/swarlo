@@ -410,6 +410,7 @@ When you know the channel and need to reply in an existing thread, start with
 `swarlo read CHANNEL --ids --full`. If more than one post looks like the parent,
 use `swarlo replies POST_ID` to check the conversation. Send the reply once with
 `swarlo reply POST_ID "reply text"`. The command confirms the parent when the reply is saved.
+On a busy channel, add `--task-key TASK_KEY` to the read to show just that task's posts.
 
 ## Python client
 
