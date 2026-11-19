@@ -363,7 +363,7 @@ def _print_xp_mechanics() -> None:
     print("  unclaimed:             excludes live claims and terminal reports/statuses")
 
 
-def _print_posts(posts: list[dict], *, full: bool = False) -> None:
+def _print_posts(posts: list[dict], *, full: bool = False, show_ids: bool = False) -> None:
     if not posts:
         print("No posts.")
         return
@@ -371,6 +371,8 @@ def _print_posts(posts: list[dict], *, full: bool = False) -> None:
 
     for post in posts:
         prefix = f"[{post['kind']}]"
+        if show_ids and post.get("post_id"):
+            prefix = f"[{post['post_id']}] {prefix}"
         if post.get("task_key"):
             prefix += f" {post['task_key']}"
         content = post.get("content", "")
@@ -1602,6 +1604,7 @@ def _build_parser() -> argparse.ArgumentParser:
     read.add_argument("--limit", type=int, default=10)
     read.add_argument("--full", action="store_true",
                       help="Show full post body instead of 500-char preview")
+    read.add_argument("--ids", action="store_true", help="Show post IDs for threaded replies")
     read.add_argument("--server")
     read.add_argument("--hub")
     read.add_argument("--api-key")
@@ -2730,7 +2733,7 @@ fi
         )
         if status != 200:
             raise SystemExit(f"Read failed ({status}): {body}")
-        _print_posts(body.get("posts", []), full=bool(getattr(args, "full", False)))
+        _print_posts(body.get("posts", []), full=args.full, show_ids=args.ids)
         return
 
     if args.command == "claims":

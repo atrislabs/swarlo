@@ -717,7 +717,8 @@ def test_replies_empty(monkeypatch, tmp_path, capsys):
     assert "No replies." in capsys.readouterr().out
 
 
-def test_read_prints_posts(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("show_ids", [False, True])
+def test_read_prints_posts(monkeypatch, tmp_path, capsys, show_ids):
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({"server": "http://localhost:8080", "hub": "my-team", "api_key": "secret"}))
     monkeypatch.setenv("SWARLO_CONFIG", str(config_path))
@@ -727,6 +728,7 @@ def test_read_prints_posts(monkeypatch, tmp_path, capsys):
         return 200, {
             "posts": [
                 {
+                    "post_id": "post-123",
                     "kind": "claim",
                     "task_key": "task:1",
                     "member_name": "Hugo",
@@ -736,10 +738,16 @@ def test_read_prints_posts(monkeypatch, tmp_path, capsys):
         }
 
     monkeypatch.setattr(cli, "_request", fake_request)
-    monkeypatch.setattr(sys, "argv", ["swarlo", "read", "ops lane"])
+    args = ["swarlo", "read", "ops lane"]
+    if show_ids:
+        args.append("--ids")
+    monkeypatch.setattr(sys, "argv", args)
 
     cli.main()
-    assert "[claim] task:1 Hugo: Taking this" in capsys.readouterr().out
+    expected = "[claim] task:1 Hugo: Taking this"
+    if show_ids:
+        expected = "[post-123] " + expected
+    assert capsys.readouterr().out.strip() == expected
 
 
 def test_score_prints_xp_leader(monkeypatch, tmp_path, capsys):
