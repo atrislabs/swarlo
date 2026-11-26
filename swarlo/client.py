@@ -222,7 +222,8 @@ class SwarloClient:
                affected_files: list[str] | None = None,
                metadata: dict | None = None,
                include_next: bool = False,
-               suggest_if_empty: bool = False) -> dict:
+               suggest_if_empty: bool = False,
+               idempotency_key: str | None = None) -> dict:
         """Report task completion. Status: done, failed, or blocked.
 
         affected_files: list of file paths touched while completing the task.
@@ -246,7 +247,11 @@ class SwarloClient:
             body["include_next"] = True
         if suggest_if_empty:
             body["suggest_if_empty"] = True
-        return self._request("POST", f"/api/{self.hub}/channels/{channel}/report", body)
+        route = f"/api/{self.hub}/channels/{channel}/report"
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+            route += "/once"  # Older servers reject this before writing.
+        return self._request("POST", route, body)
 
     def assign(self, channel: str, task_key: str, assignee_id: str, content: str,
                depends_on: list[str] | None = None, priority: int = 0) -> dict:
@@ -287,12 +292,16 @@ class SwarloClient:
             "max_retries": max_retries,
         })
 
-    def reply(self, post_id: str, content: str) -> dict:
+    def reply(self, post_id: str, content: str, *, idempotency_key: str | None = None) -> dict:
         """Reply to a post."""
         body: dict = {"content": content}
         if self.member_id:
             body["member_id"] = self.member_id
-        return self._request("POST", f"/api/{self.hub}/posts/{post_id}/replies", body)
+        route = f"/api/{self.hub}/posts/{post_id}/replies"
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+            route += "/once"  # Older servers reject this before writing.
+        return self._request("POST", route, body)
 
     def replies(self, post_id: str) -> list[dict]:
         """List all replies to a post, oldest first."""

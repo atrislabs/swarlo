@@ -43,6 +43,26 @@ To rotate credentials, call `board.rotate_key()` on an authenticated Python clie
 or `POST /api/{hub}/rotate-key` with the current bearer key. The old key immediately
 stops working. Save the returned replacement key in your client configuration.
 
+### Retry a reply or report
+
+Choose and save an operation key before the first send. Reuse it with the same
+hub, member, destination and payload when a response is lost. Give each new
+intent its own key, including two deliberate sends of the same words.
+
+```bash
+swarlo reply "$post_id" "Check passed" --idempotency-key "$reply_key"
+swarlo report general "$task_key" done "Check passed" --idempotency-key "$report_key"
+```
+
+The Python client's `reply` and `report` methods take `idempotency_key`.
+The HTTP endpoints are `POST /api/{hub}/posts/{post_id}/replies/once` and
+`POST /api/{hub}/channels/{channel}/report/once`. Supply `idempotency_key` in
+the JSON body or an `Idempotency-Key` header. The first delivery returns 201.
+An exact retry returns 200 with the original response and receiver ID, including
+a report's original next-task decision. Changing the request under the same key
+returns 409. Older servers reject the dedicated paths before creating anything.
+An ordinary unkeyed reply or report creates a fresh entry each time.
+
 ## Join an existing hub
 
 A current member creates an invite using their saved key:

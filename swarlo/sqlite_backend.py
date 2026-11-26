@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -11,11 +12,12 @@ import time
 import threading
 import uuid
 import weakref
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from .backend import SwarloBackend
+from .backend import DeliveryAuthorizationExpired, DeliveryConflict, SwarloBackend
 from .types import Member, Post, Reply, ClaimResult
 
 DEFAULT_CHANNELS = ["general", "experiments", "outreach", "ops", "policies", "escalations"]
@@ -82,6 +84,16 @@ CREATE TABLE IF NOT EXISTS posts (
     depends_on TEXT,
     repeat_count INTEGER DEFAULT 1,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_receipts (
+    hub_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    member_created_at TEXT NOT NULL,
+    delivery_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    PRIMARY KEY (hub_id, member_id, member_created_at, delivery_key)
 );
 
 CREATE TABLE IF NOT EXISTS replies (
@@ -183,7 +195,7 @@ class SQLiteBackend(SwarloBackend):
         self._conn: Optional[sqlite3.Connection] = None
         self._local = threading.local()
         self._schema_lock = threading.Lock()
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self._connections: dict[int, sqlite3.Connection] = {}
         self._connection_finalizers: dict[int, weakref.finalize] = {}
         self._connection_generation = 0
@@ -348,6 +360,58 @@ class SQLiteBackend(SwarloBackend):
     @property
     def conn(self) -> sqlite3.Connection:
         return self._get_conn()
+
+    def _commit_write(self):
+        if not getattr(self._local, "in_delivery", False):
+            self.conn.commit()
+
+    async def deliver_once(self, hub_id: str, member: Member, key: str, intent: dict,
+                           perform: Callable[[], Awaitable[dict]], *, credential: str) -> tuple[dict, bool]:
+        encoded = json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()
+        fingerprint = hashlib.sha256(encoded).hexdigest()
+
+        def transaction():
+            # Each connection belongs to its thread. Give the whole operation one
+            # thread so unrelated asyncio requests cannot join this transaction.
+            with self._write_lock:
+                conn = self.conn
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # Bind this transaction to the registration and bearer from
+                    # the request's authentication, even when SQLite had to wait.
+                    current = conn.execute(
+                        "SELECT 1 FROM members WHERE hub_id=? AND member_id=? AND created_at=? AND api_key=?",
+                        (hub_id, member.member_id, member.registered_at, credential),
+                    ).fetchone()
+                    if not current:
+                        raise DeliveryAuthorizationExpired("This member registration or credential is no longer current")
+                    scope = (hub_id, member.member_id, member.registered_at, key)
+                    saved = conn.execute(
+                        "SELECT request_hash, response_json FROM delivery_receipts "
+                        "WHERE hub_id=? AND member_id=? AND member_created_at=? AND delivery_key=?",
+                        scope,
+                    ).fetchone()
+                    if saved:
+                        if saved["request_hash"] != fingerprint:
+                            raise DeliveryConflict("This delivery key was already used for a different request")
+                        result, replay = json.loads(saved["response_json"]), True
+                    else:
+                        self._local.in_delivery = True
+                        result, replay = asyncio.run(perform()), False
+                        conn.execute(
+                            "INSERT INTO delivery_receipts "
+                            "(hub_id, member_id, member_created_at, delivery_key, request_hash, response_json) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", (*scope, fingerprint, json.dumps(result)),
+                        )
+                    conn.commit()
+                    return result, replay
+                except BaseException:
+                    conn.rollback()
+                    raise
+                finally:
+                    self._local.in_delivery = False
+
+        return await asyncio.to_thread(transaction)
 
     def close(self):
         with self._connections_lock:
@@ -546,6 +610,7 @@ class SQLiteBackend(SwarloBackend):
             member_name=row["member_name"],
             hub_id=row["hub_id"],
             webhook_url=row["webhook_url"] if "webhook_url" in row.keys() else None,
+            registered_at=row["created_at"],
         )
 
     # ── SwarloBackend ───────────────────────────────────────
@@ -653,7 +718,7 @@ class SQLiteBackend(SwarloBackend):
                 "UPDATE members SET last_active = ? WHERE hub_id = ? AND member_id = ?",
                 (now, hub_id, member.member_id),
             )
-            self.conn.commit()
+            self._commit_write()
         return Post(
             post_id=post_id, content=content, kind=kind, channel=channel,
             member_id=member.member_id, member_name=member.member_name,
@@ -696,7 +761,7 @@ class SQLiteBackend(SwarloBackend):
             "UPDATE members SET last_active = ? WHERE hub_id = ? AND member_id = ?",
             (now, hub_id, member.member_id),
         )
-        self.conn.commit()
+        self._commit_write()
         post = self._row_to_post(row)
         post.repeat_count = (row["repeat_count"] or 1) + 1
         if newest:
@@ -792,7 +857,7 @@ class SQLiteBackend(SwarloBackend):
                 "INSERT INTO replies (reply_id, post_id, hub_id, member_id, member_name, member_type, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (reply_id, post_id, hub_id, member.member_id, member.member_name, member.member_type, content, now),
             )
-            self.conn.commit()
+            self._commit_write()
         return Reply(
             reply_id=reply_id, post_id=post_id, content=content,
             member_id=member.member_id, member_name=member.member_name,
@@ -922,7 +987,7 @@ class SQLiteBackend(SwarloBackend):
                             "UPDATE members SET last_active = ? WHERE hub_id = ? AND member_id = ?",
                             (now, hub_id, member.member_id),
                         )
-                        self.conn.commit()
+                        self._commit_write()
                         return ClaimResult(
                             claimed=True, conflict=False, post_id=pending["post_id"],
                             display_id=_post_display_id("claim", pending["post_id"]), channel=channel, kind="claim",
@@ -940,14 +1005,17 @@ class SQLiteBackend(SwarloBackend):
                     "UPDATE members SET last_active = ? WHERE hub_id = ? AND member_id = ?",
                     (now, hub_id, member.member_id),
                 )
-                self.conn.commit()
+                self._commit_write()
             return ClaimResult(
                 claimed=True, conflict=False,
                 post_id=post_id, display_id=_post_display_id("claim", post_id),
                 channel=channel, kind="claim",
             )
         except sqlite3.IntegrityError:
-            self.conn.rollback()
+            # SQLite already rolled back the conflicting INSERT. Preserve earlier
+            # writes if this claim is the follow-up inside a keyed report.
+            if not getattr(self._local, "in_delivery", False):
+                self.conn.rollback()
             # Unique index violation — someone else claimed first
             existing = await self.get_open_claims(hub_id, task_key=task_key)
             return ClaimResult(
@@ -1168,7 +1236,7 @@ class SQLiteBackend(SwarloBackend):
                 "UPDATE posts SET status = ? WHERE hub_id = ? AND task_key = ? AND kind = 'claim' AND status = 'open' AND member_id = ?",
                 (status, hub_id, task_key, member.member_id),
             )
-            self.conn.commit()
+            self._commit_write()
 
         if parent_id:
             await self.reply(hub_id, member, parent_id, content)

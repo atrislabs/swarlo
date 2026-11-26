@@ -127,6 +127,9 @@ HUB_ROUTE_CASES = [
     ("POST", "/channels/general/report", {
         "task_key": "active-task", "status": "done", "content": "Finished",
     }, 201),
+    ("POST", "/channels/general/report/once", {
+        "task_key": "active-task", "status": "done", "content": "Finished", "idempotency_key": "report",
+    }, 201),
     ("POST", "/channels/general/touch", {"task_key": "active-task"}, 200),
     ("GET", "/ping/worker", None, 200),
     ("GET", "/ready/worker", None, 200),
@@ -142,6 +145,7 @@ HUB_ROUTE_CASES = [
     ("GET", "/summary", None, 200),
     ("GET", "/posts/{post_id}/replies", None, 200),
     ("POST", "/posts/{post_id}/replies", {"content": "New reply"}, 201),
+    ("POST", "/posts/{post_id}/replies/once", {"content": "New reply", "idempotency_key": "reply"}, 201),
     ("POST", "/suggest", None, 200),
     ("GET", "/members", None, 200),
     ("DELETE", "/members/removable", None, 200),
@@ -1506,3 +1510,84 @@ def test_ping_does_not_refresh_another_members_last_seen(client, fresh_backend):
         "SELECT last_seen FROM members WHERE member_id = ? AND hub_id = ?", ("idle", "alpha"),
     ).fetchone()
     assert row[0] == "2000-01-01T00:00:00+00:00"
+
+
+class TestDeliveryReplay:
+    def test_reply_replay_survives_restart_and_preserves_intent(self, client, fresh_backend):
+        key = _register(client, "reviewer", "Reviewer")
+        auth = _auth(key)
+        channel = "/api/atris/channels/general"
+        post = client.post(channel + "/posts", headers=auth, json={"content": "Review request"}).json()
+        route = f"/api/atris/posts/{post['post_id']}/replies"
+        send = {"content": "Checked", "idempotency_key": "delivery-1"}
+        first = client.post(route + "/once", headers=auth, json=send)
+        assert first.status_code == 201
+        fresh_backend.close()
+        replay = client.post(route + "/once", headers=auth, json=send)
+        assert replay.status_code == 200 and first.json() == replay.json()
+        assert client.post(route, headers=auth, json={**send, "content": "Changed"}).status_code == 409
+        assert client.post(route, headers={**auth, "Idempotency-Key": "delivery-1"}, json={"content": "Checked"}).status_code == 200
+        assert client.post(route + "/once", headers=auth, json={"content": "No key"}).status_code == 422
+        second = client.post(route, headers=auth, json={**send, "idempotency_key": "delivery-2"})
+        assert second.json()["reply_id"] != first.json()["reply_id"]
+        for _ in range(2):
+            assert client.post(route, headers=auth, json={"content": "Checked"}).status_code == 201
+        rows = client.get(route, headers=auth).json()["replies"]
+        assert len(rows) == len({row["reply_id"] for row in rows}) == 4
+        assert all(row["member_id"] == "reviewer" and row["post_id"] == post["post_id"] for row in rows)
+
+    def test_keyed_report_caches_next_claim_and_binds_payload(self, client):
+        owner = _auth(_register(client, "owner", "Owner", member_type="human"))
+        worker = _auth(_register(client, "worker", "Worker"))
+        route = "/api/atris/channels/general"
+        client.post(route + "/claim", headers=worker, json={"task_key": "work", "content": "Start"}).raise_for_status()
+        client.post(route + "/assign", headers=owner, json={"task_key": "next", "assignee_id": "worker", "content": "Follow up"}).raise_for_status()
+        report = {"task_key": "work", "content": "Ready", "status": "done", "include_next": True, "idempotency_key": "finish"}
+        first = client.post(route + "/report/once", headers=worker, json=report)
+        assert first.status_code == 201
+        assert first.json()["next_task"]["task_key"] == "next"
+        replay = client.post(route + "/report/once", headers=worker, json=report)
+        assert replay.status_code == 200 and replay.json() == first.json()
+        for change in ({"task_key": "other"}, {"status": "failed"}, {"include_next": False}, {"metadata": {"attempt": 1}}):
+            assert client.post(route + "/report", headers=worker, json={**report, **change}).status_code == 409
+        rows = client.get(route + "/posts", headers=owner).json()["posts"]
+        assert sum(p["kind"] == "result" and p["task_key"] == "work" for p in rows) == 1
+
+    def test_receipt_failure_rolls_back_effect_and_claim(self, client, fresh_backend):
+        auth = _auth(_register(client, "worker", "Worker"))
+        route = "/api/atris/channels/general"
+        client.post(route + "/claim", headers=auth, json={"task_key": "work", "content": "Start"}).raise_for_status()
+        report = {"task_key": "work", "content": "Ready", "status": "done", "idempotency_key": "finish"}
+        conn = fresh_backend.conn
+        conn.execute("CREATE TRIGGER break_receipt BEFORE INSERT ON delivery_receipts BEGIN SELECT RAISE(ABORT, 'power loss'); END")
+        conn.commit()
+        import sqlite3
+        with pytest.raises(sqlite3.IntegrityError, match="power loss"):
+            client.post(route + "/report/once", headers=auth, json=report)
+        assert conn.execute("SELECT COUNT(*) FROM posts WHERE kind='result'").fetchone()[0] == 0
+        assert conn.execute("SELECT status FROM posts WHERE kind='claim'").fetchone()[0] == "open"
+        conn.execute("DROP TRIGGER break_receipt")
+        conn.commit()
+        assert client.post(route + "/report/once", headers=auth, json=report).status_code == 201
+
+    def test_scope_and_destination_are_bound_after_database_upgrade(self, client, fresh_backend):
+        reviewer = _auth(_register(client, "reviewer", "Reviewer"))
+        second = _auth(_register(client, "another", "Another"))
+        other_hub = _auth(_register(client, "reviewer", "Reviewer", hub="other"))
+        def thread(hub, auth, content):
+            post = client.post(f"/api/{hub}/channels/general/posts", headers=auth, json={"content": content}).json()
+            return f"/api/{hub}/posts/{post['post_id']}/replies/once"
+        first = thread("atris", reviewer, "First")
+        elsewhere = thread("atris", reviewer, "Elsewhere")
+        other = thread("other", other_hub, "First")
+        # A pre-upgrade database has live threads and no receipt table.
+        fresh_backend.conn.execute("DROP TABLE delivery_receipts")
+        fresh_backend.conn.commit()
+        fresh_backend.close()
+        body = {"content": "Checked", "idempotency_key": "op"}
+        assert client.post(first, headers=reviewer, json=body).status_code == 201
+        assert client.post(elsewhere, headers=reviewer, json=body).status_code == 409
+        assert client.post(first, headers=second, json=body).status_code == 201
+        assert client.post(first, headers=second, json={**body, "member_id": "reviewer"}).status_code == 403
+        assert client.post(other, headers=other_hub, json=body).status_code == 201
+        assert client.post(first, headers=reviewer, json=body).status_code == 200

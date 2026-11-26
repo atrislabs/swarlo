@@ -1647,6 +1647,7 @@ def _build_parser() -> argparse.ArgumentParser:
     report.add_argument("--affected-file", action="append", default=[],
                         dest="affected_files",
                         help="file path touched (repeatable)")
+    report.add_argument("--idempotency-key", help="reuse this key to retry the same delivery")
     report.add_argument("--server")
     report.add_argument("--hub")
     report.add_argument("--api-key")
@@ -2056,6 +2057,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     reply.add_argument("post_id")
     reply.add_argument("content")
+    reply.add_argument("--idempotency-key", help="reuse this key to retry the same delivery")
     reply.add_argument("--server")
     reply.add_argument("--hub")
     reply.add_argument("--api-key")
@@ -2812,15 +2814,21 @@ fi
             payload["suggest_if_empty"] = True
         if args.affected_files:
             payload["affected_files"] = list(args.affected_files)
+        route = f"/api/{runtime['hub']}/channels/{channel}/report"
+        if args.idempotency_key is not None:
+            payload["idempotency_key"] = args.idempotency_key
+            route += "/once"
         status, body = _request(
             "POST",
-            f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/{channel}/report",
+            f"{runtime['server'].rstrip('/')}{route}",
             payload,
             api_key=runtime["api_key"],
         )
         if status not in (200, 201):
             raise SystemExit(f"Report failed ({status}): {body}")
         print(f"Reported {args.status} for {args.task_key} on #{args.channel}")
+        if args.idempotency_key is not None:
+            print(f"Result ID: {body['post_id']}")
         if args.include_next:
             nxt = body.get("next_task")
             if nxt:
@@ -3300,18 +3308,22 @@ fi
     if args.command == "reply":
         runtime = _require_runtime(args)
         post_id = urllib.parse.quote(args.post_id, safe="")
+        route = f"/api/{runtime['hub']}/posts/{post_id}/replies"
+        payload = {"content": args.content}
+        if runtime.get("member_id"):
+            payload["member_id"] = runtime["member_id"]
+        if args.idempotency_key is not None:
+            payload["idempotency_key"] = args.idempotency_key
+            route += "/once"
         status, body = _request(
-            "POST",
-            f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/posts/{post_id}/replies",
-            {
-                "content": args.content,
-                **({"member_id": runtime["member_id"]} if runtime.get("member_id") else {}),
-            },
+            "POST", f"{runtime['server'].rstrip('/')}{route}", payload,
             api_key=runtime["api_key"],
         )
         if status not in (200, 201):
             _raise_http_failure("Reply", status, body, route="/api/{hub}/posts/{post_id}/replies")
         print(f"Replied to {args.post_id}")
+        if args.idempotency_key is not None:
+            print(f"Reply ID: {body['reply_id']}")
         return
 
     if args.command == "replies":
