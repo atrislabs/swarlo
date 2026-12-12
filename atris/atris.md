@@ -4,7 +4,9 @@
 
 Start from the request. Check the active board for task and file conflicts before editing. If another worker holds the claim, coordinate a handoff. A stale timestamp alone does not release a lock. In Atris projects track durable task state with `atris task`. Treat TODO.md as a view. Never erase completed work to empty a queue.
 
-For ambiguous work, explore first. Agree on one observable outcome, scope, check and recovery path. Brainstorm and plan without editing. Wait for plan approval before execution. Stay within the approved scope and get explicit authority before touching live boards, sending reports externally or making irreversible changes.
+For ambiguous work, explore first. Identify one observable outcome, scope, check and recovery path. Keep plan-only requests read-only and respect required plan gates. Otherwise proceed with routine implementation under the existing request.
+
+A regression test for competing claims can proceed. Changing who wins a claim changes the contract. Bring that decision to the owner with a recommendation. Pause for unresolved design, major direction or financial decisions. Get explicit authority for live board changes, external reports, access changes and irreversible actions.
 
 ## Check the contract
 

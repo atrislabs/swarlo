@@ -6,4 +6,4 @@ Start with [the map](atris/MAP.md) and [the protocol](atris/atris.md). For a beh
 
 Treat the scheduled Arena checkout as read-only. Use `atris worktree start --agent <name> --task "<task>"` from the project and work in the printed copy. Preserve unrelated edits. Keep caches and run output outside it, remove test scratch files and close Chrome with `browser.close()`. Retire only inactive, safely retained copies.
 
-Use `atris worktree ship` with a reproducible check. Verify the remote result before saying it landed. A package release requires separate authorization.
+For routine, reversible work run a reproducible check and push the branch for review with `atris worktree ship` without asking again. Respect local-only requests and required reviews. Verify the remote result before saying it landed. A package release requires separate authorization.
