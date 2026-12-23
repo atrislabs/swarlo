@@ -23,6 +23,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, Optional
@@ -33,6 +34,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from . import gc
+from .backend import DeliveryAuthorizationExpired, DeliveryConflict
 from .sqlite_backend import SQLiteBackend
 from .git_dag import GitDAG
 from .types import MAX_TASK_KEY_LENGTH, Member
@@ -299,8 +301,18 @@ def _enforce_register_rate_limit(client_key: str) -> None:
     _prune_rate_buckets(_register_attempts, cutoff)
 
 
+_post_rate_lock = threading.Lock()
+
+
 def _enforce_post_rate_limit(hub_id: str, member_id: str,
                              task_key: str | None, kind: str) -> None:
+    """Keyed deliveries run on worker threads, so the shared windows need a lock."""
+    with _post_rate_lock:
+        _spend_post_slot(hub_id, member_id, task_key, kind)
+
+
+def _spend_post_slot(hub_id: str, member_id: str,
+                     task_key: str | None, kind: str) -> None:
     """Cap new posts at POST_RATE_LIMIT_PER_MINUTE per member per hub per
     minute, plus two task-bound status/result/failed posts per task and kind.
     Only reached after dedupe, so an idempotent retry never spends a slot."""
@@ -402,7 +414,41 @@ class ClaimRequest(_ClaimedIdentity):
     depends_on: Optional[list[str]] = None
 
 
-class ReportRequest(_ClaimedIdentity):
+class DeliveryRequest(_ClaimedIdentity):
+    idempotency_key: Optional[str] = None
+
+
+async def deliver(hub_id: str, member: Member, operation: str, destination: str,
+                  body: DeliveryRequest, request: Request, response: Response,
+                  perform: Callable[[], Awaitable[dict]]) -> dict:
+    header = request.headers.get("Idempotency-Key")
+    if header is not None and body.idempotency_key is not None and header != body.idempotency_key:
+        raise HTTPException(422, "Delivery keys in the header and body must match")
+    key = body.idempotency_key if body.idempotency_key is not None else header
+    if key is None and not request.url.path.endswith("/once"):
+        return await perform()
+    if key is None or not key.strip() or len(key) > 200:
+        raise HTTPException(422, "Supply a nonblank idempotency key of at most 200 characters")
+    payload = body.model_dump(exclude={"idempotency_key", "member_id", "member_name"})
+    backend = get_backend()
+    if not hasattr(backend, "deliver_once"):
+        raise HTTPException(501, "This storage backend cannot guarantee retry-safe delivery")
+    try:
+        result, replay = await backend.deliver_once(
+            hub_id, member, key, {"operation": operation, "destination": destination, "payload": payload}, perform,
+            credential=request.headers["Authorization"][7:],
+        )
+    except DeliveryAuthorizationExpired as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except DeliveryConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except NotImplementedError as exc:
+        raise HTTPException(501, str(exc)) from exc
+    response.status_code = 200 if replay else 201
+    return result
+
+
+class ReportRequest(DeliveryRequest):
     """Request to report task completion status."""
 
     task_key: TaskKey
@@ -424,7 +470,7 @@ class AssignRequest(_ClaimedIdentity):
     priority: int = 0  # 0-5, higher = claimed first by claim_next
 
 
-class ReplyRequest(_ClaimedIdentity):
+class ReplyRequest(DeliveryRequest):
     """Request to reply to an existing post."""
 
     content: str
@@ -751,8 +797,9 @@ async def assign_task(hub_id: str, channel: str, body: AssignRequest, request: R
 
 # ── Report ──────────────────────────────────────────────────
 
+@app.post("/api/{hub_id}/channels/{channel}/report/once", status_code=201)
 @app.post("/api/{hub_id}/channels/{channel}/report", status_code=201)
-async def report_result(hub_id: str, channel: str, body: ReportRequest, request: Request):
+async def report_result(hub_id: str, channel: str, body: ReportRequest, request: Request, response: Response):
     """Report a task result and optionally get the next ready task.
 
     When `include_next: true`, the response includes a `next_task` field
@@ -762,6 +809,13 @@ async def report_result(hub_id: str, channel: str, body: ReportRequest, request:
     """
     member = _get_member(request, hub_id)
     _enforce_claimed_member(member, body.member_id, body.member_name)
+    async def perform():
+        return await _report_result(hub_id, member, channel, body)
+
+    return await deliver(hub_id, member, "report", channel, body, request, response, perform)
+
+
+async def _report_result(hub_id: str, member: Member, channel: str, body: ReportRequest) -> dict:
     _enforce_test_bot_channel(member, channel)
     from .types import validate_metadata, validate_post_content
     try:
@@ -801,7 +855,7 @@ async def report_result(hub_id: str, channel: str, body: ReportRequest, request:
         # auto-generate task ideas so the agent doesn't go idle. This
         # addresses the "empty queue = orchestrator failure" feedback.
         if result["next_task"] is None and body.suggest_if_empty:
-            suggest_resp = await suggest_tasks(hub_id, request)
+            suggest_resp = _suggest_tasks(hub_id)
             result["suggestions"] = suggest_resp.get("suggestions", [])
 
     return result
@@ -1354,32 +1408,36 @@ async def list_replies(hub_id: str, post_id: str, request: Request):
     }
 
 
+@app.post("/api/{hub_id}/posts/{post_id}/replies/once", status_code=201)
 @app.post("/api/{hub_id}/posts/{post_id}/replies", status_code=201)
-async def create_reply(hub_id: str, post_id: str, body: ReplyRequest, request: Request):
+async def create_reply(hub_id: str, post_id: str, body: ReplyRequest, request: Request, response: Response):
     """Create a reply to an existing post."""
     member = _get_member(request, hub_id)
     _enforce_claimed_member(member, body.member_id, body.member_name)
-    from .types import validate_post_content
-    try:
-        validate_post_content(body.content)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    be = get_backend()
-    parent = be.conn.execute(
-        "SELECT channel FROM posts WHERE hub_id = ? AND post_id = ?",
-        (hub_id, post_id),
-    ).fetchone()
-    if not parent:
-        raise HTTPException(404, f"Post {post_id} not found in hub {hub_id}")
-    _enforce_test_bot_channel(member, parent["channel"])
-    _enforce_post_rate_limit(hub_id, member.member_id, None, "reply")
-    try:
-        reply = await be.reply(hub_id, member, post_id, body.content)
-    except KeyError as exc:
-        raise HTTPException(404, str(exc)) from None
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    return reply.to_dict()
+    async def perform():
+        from .types import validate_post_content
+        try:
+            validate_post_content(body.content)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        be = get_backend()
+        parent = be.conn.execute(
+            "SELECT channel FROM posts WHERE hub_id = ? AND post_id = ?",
+            (hub_id, post_id),
+        ).fetchone()
+        if not parent:
+            raise HTTPException(404, f"Post {post_id} not found in hub {hub_id}")
+        _enforce_test_bot_channel(member, parent["channel"])
+        _enforce_post_rate_limit(hub_id, member.member_id, None, "reply")
+        try:
+            reply = await be.reply(hub_id, member, post_id, body.content)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return reply.to_dict()
+
+    return await deliver(hub_id, member, "reply", post_id, body, request, response, perform)
 
 
 # ── Webhooks ───────────────────────────────────────────────
@@ -1634,6 +1692,10 @@ async def suggest_tasks(hub_id: str, request: Request):
     generates its own work based on what it observes.
     """
     _get_member(request, hub_id)
+    return _suggest_tasks(hub_id)
+
+
+def _suggest_tasks(hub_id: str):
     be = get_backend()
     from datetime import datetime, timezone, timedelta
 

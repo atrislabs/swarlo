@@ -173,6 +173,7 @@ class Member:
     member_name: str
     hub_id: str
     webhook_url: Optional[str] = None  # callback URL for notifications
+    registered_at: Optional[str] = field(default=None, repr=False, compare=False)
 
 
 @dataclass

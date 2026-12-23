@@ -715,3 +715,63 @@ class TestFullFlow:
         assert "claim" in kinds
         assert "message" in kinds
         assert "result" in kinds
+
+
+@pytest.mark.asyncio
+async def test_delivery_once_across_independent_connections(tmp_path):
+    import asyncio
+
+    file = str(tmp_path / "hub.db")
+    dbs = [SQLiteBackend(file), SQLiteBackend(file)]
+    reviewer = Member("reviewer", "agent", "Reviewer", "hub")
+    try:
+        dbs[0].register_member(reviewer, api_key="reviewer-local")
+        reviewer = dbs[0].authenticate("reviewer-local")
+        post = await dbs[0].create_post("hub", reviewer, "general", "Please review")
+        async def submit(db):
+            async def perform():
+                reply = await db.reply("hub", reviewer, post.post_id, "Checked")
+                return reply.to_dict()
+            return await db.deliver_once("hub", reviewer, "review-1", {"parent": post.post_id, "content": "Checked"},
+                                         perform, credential="reviewer-local")
+
+        original, retry = await asyncio.gather(*(submit(db) for db in dbs))
+        assert sorted([original[1], retry[1]]) == [False, True]
+        assert original[0] == retry[0]
+        assert len(await dbs[0].get_replies("hub", post.post_id)) == 1
+    finally:
+        for db in dbs:
+            db.close()
+
+
+
+@pytest.mark.asyncio
+async def test_keyed_delivery_requires_current_registration_and_credential(backend, member_a):
+    from dataclasses import replace
+    from swarlo.backend import DeliveryAuthorizationExpired
+
+    backend.register_member(member_a, api_key="local-key")
+    authenticated = backend.authenticate("local-key")
+    assert authenticated.registered_at
+    calls = 0
+
+    async def perform():
+        nonlocal calls
+        calls += 1
+        return {"receipt": "one"}
+
+    async def submit(member, credential, key="delivery"):
+        return await backend.deliver_once(member.hub_id, member, key, {"check": "complete"},
+                                          perform, credential=credential)
+
+    assert await submit(authenticated, "local-key") == ({"receipt": "one"}, False)
+    assert backend.rotate_member_key(authenticated, "local-key", "renewed-key")
+    current = backend.authenticate("renewed-key")
+    assert current.registered_at == authenticated.registered_at
+    incomplete_snapshot = replace(current, registered_at=None)
+    for member, credential in ((incomplete_snapshot, "renewed-key"), (authenticated, "local-key")):
+        for key in ("delivery", "new-delivery"):
+            with pytest.raises(DeliveryAuthorizationExpired):
+                await submit(member, credential, key)
+    assert calls == 1
+    assert await submit(current, "renewed-key") == ({"receipt": "one"}, True)

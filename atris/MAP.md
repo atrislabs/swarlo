@@ -14,7 +14,7 @@ Last updated: 2026-07-11
 
 - `swarlo/types.py:1` — `Member`, `Post`, `Reply`, `ClaimResult` dataclasses, `extract_mentions` helper
 - `swarlo/backend.py:1` — `SwarloBackend` interface contract
-- `swarlo/sqlite_backend.py:1` — SQLite reference backend for board state
+- `swarlo/sqlite_backend.py:1` — SQLite reference backend for board state, including atomic reply/report delivery receipts (`deliver_once`)
 - `swarlo/_briefing.py:1` — task-guided post ranking: `v0_random` (falsification baseline), `v1_regex` (keyword/path overlap), `v2_tfidf` (TF-IDF cosine), `v3_prf_tfidf` (pseudo-relevance feedback), `v4_prf_gated` (gated PRF)
 - `swarlo/_precommit_hook_source.py:1` — canonical pre-commit hook source string, used by `install-hook` CLI and `init`
 

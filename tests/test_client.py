@@ -55,6 +55,7 @@ def server():
     yield url
 
     server.should_exit = True
+    thread.join(timeout=5)
     backend.close()
 
 
@@ -626,3 +627,46 @@ class TestSwarloError:
     def test_error_fallback_to_dict_str(self):
         err = SwarloError(422, {"foo": "bar"})
         assert "foo" in str(err) or "bar" in str(err)
+
+
+def test_concurrent_keyed_replies_and_cli_report(server, tmp_path):
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    hub = "delivery-cli"
+    worker = SwarloClient(server, hub=hub)
+    worker.join("worker")
+    parent = worker.post("general", "Please review")["post_id"]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        attempts = list(pool.map(lambda _: worker.reply(parent, "Checked", idempotency_key="one"), range(12)))
+    assert len({reply["reply_id"] for reply in attempts}) == len(worker.replies(parent)) == 1
+
+    cli = [sys.executable, "-B", "-m", "swarlo"]
+    connection = ["--server", server, "--hub", hub, "--api-key", worker.api_key]
+    env = {**os.environ, "SWARLO_CONFIG": str(tmp_path / "no-default-identity.json")}
+    env.pop("SWARLO_MEMBER_ID", None)
+    def run(*args):
+        return subprocess.run([*cli, *args, *connection], env=env, capture_output=True, text=True, check=True).stdout
+
+    reply = run("reply", parent, "Checked", "--idempotency-key", "one")
+    assert attempts[0]["reply_id"] in reply
+    worker.claim("general", "review", "Checking")
+    report = worker.report("general", "review", "done", "Ready", idempotency_key="finish")
+    assert report["post_id"] in run("report", "general", "review", "done", "Ready", "--idempotency-key", "finish")
+    assert len([p for p in worker.read("general") if p["kind"] == "result"]) == 1
+
+
+def test_keyed_client_on_older_router_preserves_empty_thread(server, monkeypatch):
+    worker = SwarloClient(server, hub="delivery-older")
+    worker.join("worker")
+    parent = worker.post("general", "Please review")["post_id"]
+    worker.claim("general", "checking", "Checking")
+    monkeypatch.setattr(app.router, "routes", [r for r in app.router.routes if not r.path.endswith("/once")])
+    with pytest.raises(SwarloError) as reply:
+        worker.reply(parent, "Checked", idempotency_key="one")
+    with pytest.raises(SwarloError) as report:
+        worker.report("general", "checking", "done", "Ready", idempotency_key="two")
+    assert reply.value.status_code == report.value.status_code == 404
+    assert worker.replies(parent) == []
+    assert all(p["kind"] != "result" for p in worker.read("general"))

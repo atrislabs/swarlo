@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -11,11 +12,13 @@ import time
 import threading
 import uuid
 import weakref
+from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from .backend import SwarloBackend
+from .backend import DeliveryAuthorizationExpired, DeliveryConflict, SwarloBackend
 from .types import Member, Post, Reply, ClaimResult
 
 DEFAULT_CHANNELS = ["general", "experiments", "outreach", "ops", "policies", "escalations"]
@@ -92,6 +95,16 @@ CREATE TABLE IF NOT EXISTS posts (
     depends_on TEXT,
     repeat_count INTEGER DEFAULT 1,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_receipts (
+    hub_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    member_created_at TEXT NOT NULL,
+    delivery_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    PRIMARY KEY (hub_id, member_id, member_created_at, delivery_key)
 );
 
 CREATE TABLE IF NOT EXISTS replies (
@@ -414,6 +427,77 @@ class SQLiteBackend(SwarloBackend):
     def conn(self) -> sqlite3.Connection:
         return self._get_conn()
 
+    @contextmanager
+    def _write(self, conn: sqlite3.Connection, immediate: bool = False):
+        """Hold the write lock for one transaction: commit on success, roll back on error.
+
+        Inside deliver_once the outer transaction owns the commit, so this becomes
+        a savepoint and the effect still lands together with its receipt.
+        """
+        with self._write_lock:
+            if getattr(self._local, "in_delivery", False):
+                conn.execute("SAVEPOINT delivery_write")
+                try:
+                    yield
+                except BaseException:
+                    conn.execute("ROLLBACK TO delivery_write")
+                    conn.execute("RELEASE delivery_write")
+                    raise
+                conn.execute("RELEASE delivery_write")
+            else:
+                with conn:
+                    if immediate:
+                        conn.execute("BEGIN IMMEDIATE")
+                    yield
+
+    async def deliver_once(self, hub_id: str, member: Member, key: str, intent: dict,
+                           perform: Callable[[], Awaitable[dict]], *, credential: str) -> tuple[dict, bool]:
+        encoded = json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()
+        fingerprint = hashlib.sha256(encoded).hexdigest()
+
+        def transaction():
+            # Each connection belongs to its thread. Give the whole operation one
+            # thread so unrelated asyncio requests cannot join this transaction.
+            with self._write_lock:
+                conn = self.conn
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # Bind this transaction to the registration and bearer from
+                    # the request's authentication, even when SQLite had to wait.
+                    current = conn.execute(
+                        "SELECT 1 FROM members WHERE hub_id=? AND member_id=? AND created_at=? AND api_key=?",
+                        (hub_id, member.member_id, member.registered_at, _hash_api_key(credential)),
+                    ).fetchone()
+                    if not current:
+                        raise DeliveryAuthorizationExpired("This member registration or credential is no longer current")
+                    scope = (hub_id, member.member_id, member.registered_at, key)
+                    saved = conn.execute(
+                        "SELECT request_hash, response_json FROM delivery_receipts "
+                        "WHERE hub_id=? AND member_id=? AND member_created_at=? AND delivery_key=?",
+                        scope,
+                    ).fetchone()
+                    if saved:
+                        if saved["request_hash"] != fingerprint:
+                            raise DeliveryConflict("This delivery key was already used for a different request")
+                        result, replay = json.loads(saved["response_json"]), True
+                    else:
+                        self._local.in_delivery = True
+                        result, replay = asyncio.run(perform()), False
+                        conn.execute(
+                            "INSERT INTO delivery_receipts "
+                            "(hub_id, member_id, member_created_at, delivery_key, request_hash, response_json) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", (*scope, fingerprint, json.dumps(result)),
+                        )
+                    conn.commit()
+                    return result, replay
+                except BaseException:
+                    conn.rollback()
+                    raise
+                finally:
+                    self._local.in_delivery = False
+
+        return await asyncio.to_thread(transaction)
+
     def close(self):
         with self._connections_lock:
             self._connection_generation += 1
@@ -446,8 +530,7 @@ class SQLiteBackend(SwarloBackend):
         including across server processes using separate backend instances.
         """
         conn = self.conn
-        with self._write_lock, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._write(conn, immediate=True):
             existing_hub = conn.execute(
                 "SELECT 1 FROM hubs WHERE hub_id = ?", (member.hub_id,),
             ).fetchone()
@@ -493,8 +576,7 @@ class SQLiteBackend(SwarloBackend):
         if member_type not in ("agent", "human") or not 1 <= expires_in_minutes <= 10080:
             raise ValueError("Invites require agent/human type and an expiry of 1 to 10080 minutes")
         conn = self.conn
-        with self._write_lock, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._write(conn, immediate=True):
             sponsor = self.authenticate(api_key, _upgrade=False)
             if not sponsor or sponsor.hub_id != hub_id:
                 raise PermissionError("A current member of this hub must create the invite")
@@ -521,7 +603,7 @@ class SQLiteBackend(SwarloBackend):
         hashed_current = _hash_api_key(current_key)
         hashed_new = _hash_api_key(new_key)
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             cur = conn.execute(
                 "UPDATE members SET api_key = ? WHERE hub_id = ? AND member_id = ? AND api_key IN (?, ?)",
                 (hashed_new, member.hub_id, member.member_id, hashed_current, current_key),
@@ -609,7 +691,7 @@ class SQLiteBackend(SwarloBackend):
     def delete_member(self, hub_id: str, member_id: str) -> bool:
         """Remove one member. Returns False if it was not on the hub."""
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             cur = conn.execute(
                 "DELETE FROM members WHERE hub_id = ? AND member_id = ?",
                 (hub_id, member_id),
@@ -626,7 +708,7 @@ class SQLiteBackend(SwarloBackend):
         stale_minutes = max(1, min(int(stale_minutes), MAX_WINDOW_MINUTES))
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)).isoformat()
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             rows = conn.execute(
                 "SELECT member_id FROM members WHERE hub_id = ? AND (last_seen IS NOT NULL AND last_seen < ?) AND member_type != 'human'",
                 (hub_id, cutoff),
@@ -646,6 +728,7 @@ class SQLiteBackend(SwarloBackend):
             member_name=row["member_name"],
             hub_id=row["hub_id"],
             webhook_url=row["webhook_url"] if "webhook_url" in row.keys() else None,
+            registered_at=row["created_at"],
         )
 
     # ── SwarloBackend ───────────────────────────────────────
@@ -744,7 +827,7 @@ class SQLiteBackend(SwarloBackend):
         depends_on_json = json.dumps(depends_on) if depends_on else None
 
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             if task_key and depends_on:
                 cycle_path = self._find_cycle(hub_id, task_key, depends_on)
                 if cycle_path:
@@ -881,7 +964,7 @@ class SQLiteBackend(SwarloBackend):
 
         if update_ids:
             conn = self.conn
-            with self._write_lock, conn:
+            with self._write(conn):
                 conn.executemany(
                     "UPDATE posts SET retry_count = retry_count + 1 WHERE post_id = ?",
                     [(pid,) for pid in update_ids],
@@ -894,7 +977,7 @@ class SQLiteBackend(SwarloBackend):
         reply_id = _uid()
         now = _utcnow()
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             parent = conn.execute(
                 "SELECT 1 FROM posts WHERE hub_id = ? AND post_id = ?",
                 (hub_id, post_id),
@@ -954,8 +1037,7 @@ class SQLiteBackend(SwarloBackend):
 
         conn = self.conn
         try:
-            with self._write_lock, conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self._write(conn, immediate=True):
                 if depends_on:
                     cycle_path = self._find_cycle(hub_id, task_key, depends_on)
                     if cycle_path:
@@ -1020,8 +1102,7 @@ class SQLiteBackend(SwarloBackend):
 
         conn = self.conn
         try:
-            with self._write_lock, conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self._write(conn, immediate=True):
                 # Auto-expire this task's stale claim first inside the same transaction.
                 conn.execute(
                     "UPDATE posts SET status = 'stale' "
@@ -1298,8 +1379,7 @@ class SQLiteBackend(SwarloBackend):
         mentions_json = json.dumps(mention_ids) if mention_ids else None
 
         conn = self.conn
-        with self._write_lock, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._write(conn, immediate=True):
             # Auto-expire any stale open claim on this task_key atomically.
             conn.execute(
                 "UPDATE posts SET status = 'stale' "
@@ -1414,7 +1494,7 @@ class SQLiteBackend(SwarloBackend):
         """Refresh a claim's heartbeat to prevent stale expiry."""
         now = _utcnow()
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             cur = conn.execute(
                 "UPDATE posts SET metadata = json_set(COALESCE(metadata, '{}'), '$.heartbeat_at', ?) "
                 "WHERE hub_id = ? AND task_key = ? AND kind = 'claim' AND status = 'open' AND member_id = ?",
@@ -1453,7 +1533,7 @@ class SQLiteBackend(SwarloBackend):
         )
         params.append(batch_limit)
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             rows = conn.execute(query, params).fetchall()
             expired_keys = [r["task_key"] for r in rows]
             if rows:
@@ -1832,7 +1912,7 @@ class SQLiteBackend(SwarloBackend):
                      member_id: str, member_name: str, message: str) -> None:
         """Index a commit in the metadata store."""
         conn = self.conn
-        with self._write_lock, conn:
+        with self._write(conn):
             conn.execute(
                 "INSERT OR IGNORE INTO commits (hash, parent_hash, hub_id, member_id, member_name, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (hash, parent_hash or None, hub_id, member_id, member_name, message, _utcnow()),

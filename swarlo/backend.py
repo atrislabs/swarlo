@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from typing import Optional
 
 from .types import Member, Post, Reply, ClaimResult
+
+
+class DeliveryAuthorizationExpired(PermissionError):
+    """The authenticated registration or credential has changed."""
+
+
+class DeliveryConflict(ValueError):
+    """A member reused a delivery key for a different request."""
 
 
 class SwarloBackend(ABC):
@@ -13,6 +22,11 @@ class SwarloBackend(ABC):
     Implementations must provide methods for channel management,
     post creation, task claiming, and member coordination.
     """
+
+    async def deliver_once(self, hub_id: str, member: Member, key: str, intent: dict,
+                           perform: Callable[[], Awaitable[dict]], *, credential: str) -> tuple[dict, bool]:
+        """Commit the effect and its response together. True means an existing response."""
+        raise NotImplementedError("This storage backend cannot guarantee retry-safe delivery")
 
     @abstractmethod
     async def list_channels(self, hub_id: str) -> list[str]: ...
