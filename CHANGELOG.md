@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.10.0 (2026-12-25)
+
 - **Security limits**: request bodies over 1 MB are refused before sign-in (`/git/push` keeps its 50 MB limit, checked after the key). A `/briefing` task is capped at 4,000 characters. `/git/diff` stops at 10 MB with 413, and files over 1 MB show as binary. A pushed bundle may name at most 100 different commits, each commit object up to 1 MB.
 - **Names**: a new member cannot take a human operator's name or id. In an @mention an exact id wins, then a human's name.
 - **Browser pages**: writes that carry an `Origin` header are accepted only from the hub's own `localhost` or IP address. List other site names in `SWARLO_ALLOWED_ORIGINS`, separated by commas. The CLI, client and hooks are not affected.
