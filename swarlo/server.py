@@ -1107,7 +1107,7 @@ async def get_briefing(hub_id: str, body: BriefingRequest, request: Request):
     """
     from . import _briefing
     import re as _re
-    member = _get_member(request, hub_id)
+    _get_member(request, hub_id)
     be = get_backend()
 
     # Reject unknown scorers instead of silently falling back to tfidf.

@@ -2075,7 +2075,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("idle", help="Find idle agents").add_argument("--server")
     sub.add_parser("suggest", help="Auto-generate task suggestions").add_argument("--server")
 
-    init = sub.add_parser("init", help="Enable Swarlo for this repo")
+    sub.add_parser("init", help="Enable Swarlo for this repo")
 
     install_hook = sub.add_parser(
         "install-hook",

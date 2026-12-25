@@ -15,7 +15,6 @@ import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional
 
 from .backend import DeliveryAuthorizationExpired, DeliveryConflict, SwarloBackend
