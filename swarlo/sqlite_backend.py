@@ -975,8 +975,8 @@ class SQLiteBackend(SwarloBackend):
         """Re-queue tasks whose latest report is a failure. Returns retried task_keys.
 
         The bumped retry_count on that report marks the task as open again for
-        /ready, /mine and /unclaimed. Retries add up across attempts and start
-        over once the task is done, so a task that keeps failing hits the cap.
+        /ready, /mine and /unclaimed. A task already waiting for its retry is left
+        alone. The cap counts retried failures since the task was last done.
         """
         await self.force_expire_claims(hub_id, stale_minutes=30)
         conn = self.conn
@@ -994,7 +994,7 @@ class SQLiteBackend(SwarloBackend):
             for r in rows:
                 key = r["task_key"]
                 latest[key] = r
-                spent[key] = 0 if r["status"] == "done" else spent.get(key, 0) + r["retries"]
+                spent[key] = 0 if r["status"] == "done" else spent.get(key, 0) + (r["retries"] > 0)
             claimed = {
                 r["task_key"] for r in conn.execute(
                     "SELECT task_key FROM posts WHERE hub_id = ? AND kind = 'claim' AND status = 'open'",
@@ -1003,7 +1003,7 @@ class SQLiteBackend(SwarloBackend):
             }
             retry = [
                 r for key, r in latest.items()
-                if r["status"] == "failed" and spent[key] < max_retries and key not in claimed
+                if r["status"] == "failed" and not r["retries"] and spent[key] < max_retries and key not in claimed
             ]
             retry.sort(key=lambda r: (-(r["priority"] or 0), r["created_at"]))
             conn.executemany(
@@ -1061,8 +1061,6 @@ class SQLiteBackend(SwarloBackend):
         assign_content = f"Assigned {task_key} to @{assignee.member_name}: {content}"
         validate_post_content(assign_content)
 
-        now = _utcnow()
-        stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
         claim_post_id = _uid()
         assign_post_id = _uid()
         claim_mention_names = extract_mentions(content)
@@ -1070,7 +1068,6 @@ class SQLiteBackend(SwarloBackend):
         assign_mention_names = extract_mentions(assign_content)
         assign_mention_ids = self.resolve_mentions(hub_id, assign_mention_names) if assign_mention_names else []
 
-        claim_metadata_json = json.dumps({"heartbeat_at": now, "pending_assignee": assignee_id})
         claim_mentions_json = json.dumps(claim_mention_ids) if claim_mention_ids else None
         assign_metadata_json = json.dumps({"assignee_id": assignee_id, "claim_post_id": claim_post_id})
         assign_mentions_json = json.dumps(assign_mention_ids) if assign_mention_ids else None
@@ -1079,6 +1076,10 @@ class SQLiteBackend(SwarloBackend):
         conn = self.conn
         try:
             with self._write(conn, immediate=True):
+                # Stamp under the write lock, so timestamps follow commit order.
+                now = _utcnow()
+                stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+                claim_metadata_json = json.dumps({"heartbeat_at": now, "pending_assignee": assignee_id})
                 if depends_on:
                     cycle_path = self._find_cycle(hub_id, task_key, depends_on)
                     if cycle_path:
@@ -1134,16 +1135,17 @@ class SQLiteBackend(SwarloBackend):
         depends_on = validate_depends_on(depends_on)
 
         post_id = _uid()
-        now = _utcnow()
-        stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
         mention_names = extract_mentions(content)
         mention_ids = self.resolve_mentions(hub_id, mention_names) if mention_names else []
-        metadata_json = json.dumps({"heartbeat_at": now})
         mentions_json = json.dumps(mention_ids) if mention_ids else None
 
         conn = self.conn
         try:
             with self._write(conn, immediate=True):
+                # Stamp under the write lock, so timestamps follow commit order.
+                now = _utcnow()
+                stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+                metadata_json = json.dumps({"heartbeat_at": now})
                 # Auto-expire this task's stale claim first inside the same transaction.
                 conn.execute(
                     "UPDATE posts SET status = 'stale' "
@@ -1394,8 +1396,6 @@ class SQLiteBackend(SwarloBackend):
         validate_metadata(final_meta)
 
         post_id = _uid()
-        now = _utcnow()
-        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
         mention_names = extract_mentions(content)
         mention_ids = self.resolve_mentions(hub_id, mention_names) if mention_names else []
         metadata_json = json.dumps(final_meta) if final_meta is not None else None
@@ -1403,6 +1403,9 @@ class SQLiteBackend(SwarloBackend):
 
         conn = self.conn
         with self._write(conn, immediate=True):
+            # Stamp under the write lock, so timestamps follow commit order.
+            now = _utcnow()
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
             # Auto-expire any stale open claim on this task_key atomically.
             conn.execute(
                 "UPDATE posts SET status = 'stale' "
