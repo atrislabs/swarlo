@@ -21,7 +21,7 @@ Last updated: 2026-07-11
 ## Server
 
 - `swarlo/server.py:1` — FastAPI app: register, health, channels, posts, claim, claim-file, file-claims, assign, report, touch, ping, ready, mine, idle, briefing, liveness, expire, retry, claims, replay, summary, replies, suggest, members, prune, score, git push/fetch/commits/commits/{hash}/commits/{hash}/children/leaves/lineage/diff
-- `swarlo/git_dag.py:1` — git bundle / DAG layer: `init`, `commit_exists`, `get_commit_info`, `unbundle`, `create_bundle`, `diff`, `show_file`
+- `swarlo/git_dag.py:1` — git bundle / DAG layer: `init`, `commit_exists`, `get_commit_info`, `unbundle`, `create_bundle`, `diff`
 - `swarlo/gc.py:1` — the whole pruner in one module: `archive_posts` (:98, old posts + replies → `<hub>-<YYYY-MM>.db`, never open claims), `rotate_logs` (:167, copy-truncate `*.log` over cap), `keep_backups` (:188, newest 3 `atris.db.backup*`), `record_run` (:212, append to `~/.swarlo/prune.jsonl`), `start_schedule` (:278, asyncio task, trigger `schedule`, resumes from last scheduled run)
 
 ## Scripts & Examples
@@ -53,22 +53,9 @@ Last updated: 2026-07-11
 - `atris/atris.md:1` — repo workflow contract for agents
 - `atris/TODO.md:1` — active work queue
 - `atris/experiments/README.md:1` — experiment pack schema and keep/revert rules
-- `atris/experiments/summary-quality/program.md:1` — first live summary-quality experiment against `sqlite_backend.py`
-- `atris/experiments/summary-quality/measure.py:1` — summary-quality replay metric
-- `atris/experiments/summary-quality/loop.py:1` — summary-quality keep/revert loop
-- `atris/experiments/summary-quality/results.tsv:1` — experiment log; `0.8000` → reverted `0.8000` → kept `1.0000`
-- `atris/experiments/claim-scope/program.md:1` — live claim-scope experiment for hub-wide `task_key` uniqueness
 - `atris/experiments/validate.py:1` — experiment structure validator
 - `atris/experiments/benchmark_validate.py:1` — validator benchmark
 - `atris/experiments/benchmark_runtime.py:1` — runtime benchmark
-- `atris/experiments/claim-scope/measure.py:1` — replay metric for cross-channel duplicate claims and foreign report blocking
-- `atris/experiments/claim-scope/loop.py:1` — keep/revert loop for hub-wide claim uniqueness; latest validated keep reached `1.0000`
-- `atris/experiments/claim-scope/results.tsv:1` — append-only claim-scope experiment log; baseline `0.5000` → reverted `0.5000` → kept `1.0000`
-- `atris/experiments/worker-routing/program.md:1` — routing experiment program: improve builder/validator task routing
-- `atris/experiments/worker-routing/candidate.py:1` — bounded routing target: decide whether a `builder` or `validator` should claim a task
-- `atris/experiments/worker-routing/measure.py:1` — objective replay metric: 8 hardcoded role-task cases (builder×4 + validator×4), outputs JSON score
-- `atris/experiments/worker-routing/loop.py:1` — keep/revert loop for routing proposals; latest validated keep reached `1.0000`
-- `atris/experiments/worker-routing/results.tsv:1` — append-only routing experiment log; `0.5000` → `0.8750` kept → re-run `0.5000` → `1.0000` kept
 
 ## Good first self-improvement lanes
 

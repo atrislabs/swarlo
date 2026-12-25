@@ -13,7 +13,6 @@ import secrets
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional
 
 HASH_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
@@ -138,13 +137,6 @@ class GitDAG:
         if not _valid_hash(hash_a) or not _valid_hash(hash_b):
             raise ValueError("Invalid hash")
         result = self._git("diff", hash_a, hash_b)
-        return result.stdout
-
-    def show_file(self, commit_hash: str, file_path: str) -> str:
-        """Return contents of a file at a specific commit."""
-        if not _valid_hash(commit_hash):
-            raise ValueError(f"Invalid hash: {commit_hash}")
-        result = self._git("show", f"{commit_hash}:{file_path}")
         return result.stdout
 
 

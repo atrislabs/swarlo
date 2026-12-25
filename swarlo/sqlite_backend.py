@@ -15,7 +15,6 @@ import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional
 
 from .backend import DeliveryAuthorizationExpired, DeliveryConflict, SwarloBackend
@@ -1231,24 +1230,6 @@ class SQLiteBackend(SwarloBackend):
                 message=f"Already claimed by {existing[0].member_name}" if existing else "Claim conflict",
             )
 
-    async def _unmet_deps(self, hub_id: str, deps: list[str]) -> list[str]:
-        """Return the subset of deps whose task_keys have no done post yet.
-
-        A dep is "met" iff some post with that task_key has status='done'.
-        Anything else (no post, open claim, failed, etc.) counts as unmet.
-        Single query — no per-dep round trip.
-        """
-        if not deps:
-            return []
-        placeholders = ",".join("?" * len(deps))
-        rows = self.conn.execute(
-            f"SELECT DISTINCT task_key FROM posts "
-            f"WHERE hub_id = ? AND task_key IN ({placeholders}) AND status = 'done'",
-            (hub_id, *deps),
-        ).fetchall()
-        done_set = {r["task_key"] for r in rows}
-        return [d for d in deps if d not in done_set]
-
     def _explain_blocked_deps(self, hub_id: str, blocked: list[str]) -> str:
         """Render a human-readable explanation of why blocked deps aren't met.
 
@@ -1655,53 +1636,6 @@ class SQLiteBackend(SwarloBackend):
         # Higher priority first, then oldest first (FIFO within same priority)
         ready.sort(key=lambda p: (-p.priority, p.created_at))
         return ready
-
-    def bundle_upstream_handoffs(self, hub_id: str, task_key: str,
-                                 depends_on: list[str] | None) -> list[dict]:
-        """Direct-deps only (1 hop). For each done predecessor of task_key,
-        return {from, by, by_id, at, handoff} drawn from the most recent
-        result post for that dep. Posts without a handoff still yield a
-        record with handoff={} so consumers can see who shipped what.
-
-        Bounded by `len(depends_on)` — no fan-out. Returns [] if depends_on
-        is empty/None.
-        """
-        if not depends_on:
-            return []
-        unique_deps = list(dict.fromkeys(depends_on))
-        placeholders = ",".join("?" * len(unique_deps))
-        latest_by_dep: dict[str, dict] = {}
-        rows = self.conn.execute(
-            f"SELECT task_key, member_id, member_name, created_at, metadata "
-            f"FROM posts WHERE hub_id = ? AND task_key IN ({placeholders}) "
-            f"AND status = 'done' ORDER BY task_key, created_at DESC",
-            (hub_id, *unique_deps),
-        ).fetchall()
-        for row in rows:
-            latest_by_dep.setdefault(row["task_key"], row)
-
-        bundled: list[dict] = []
-        for dep_key in unique_deps:
-            row = latest_by_dep.get(dep_key)
-            if not row:
-                continue
-            meta_raw = row["metadata"]
-            handoff = {}
-            if meta_raw:
-                try:
-                    meta = json.loads(meta_raw)
-                    if isinstance(meta, dict) and isinstance(meta.get("handoff"), dict):
-                        handoff = meta["handoff"]
-                except Exception:
-                    pass
-            bundled.append({
-                "from": row["task_key"],
-                "by": row["member_name"],
-                "by_id": row["member_id"],
-                "at": row["created_at"],
-                "handoff": handoff,
-            })
-        return bundled
 
     def _lookup_deps_for_task(self, hub_id: str, task_key: str) -> list[str]:
         """Find depends_on for a task_key from authoritative claim/assign posts."""

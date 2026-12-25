@@ -1107,7 +1107,7 @@ async def get_briefing(hub_id: str, body: BriefingRequest, request: Request):
     """
     from . import _briefing
     import re as _re
-    member = _get_member(request, hub_id)
+    _get_member(request, hub_id)
     be = get_backend()
 
     # Reject unknown scorers instead of silently falling back to tfidf.
@@ -1791,7 +1791,7 @@ def _suggest_tasks(hub_id: str):
         theme_str = ", ".join(t[0] for t in top_themes[:3])
         suggestions.append({
             "reason": f"Recent shipped work clusters around: {theme_str}",
-            "suggestion": f"Look for more work in these areas — momentum is here",
+            "suggestion": "Look for more work in these areas — momentum is here",
         })
 
     if not suggestions:

@@ -61,7 +61,7 @@ class TestFullCoordinationLoop:
 
         # 2. Boss posts tasks
         for i, task in enumerate(["Write tests", "Fix bug", "Update docs"]):
-            client.post(f"/api/team/channels/general/posts",
+            client.post("/api/team/channels/general/posts",
                          json={"content": f"TASK: {task}", "kind": "message",
                                "task_key": f"T{i+1}", "priority": 2},
                          headers=_auth(boss))

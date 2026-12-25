@@ -33,7 +33,6 @@ Run experiments from `atris/experiments/`.
 
 Good first lanes:
 
-- `worker-routing`
 - claim conflict behavior
 - summary quality
 - CLI ergonomics with fixed replay cases
