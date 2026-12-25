@@ -557,12 +557,9 @@ def _build_tower_state(
             for row in open_claims
             if row.get("task_key") and not str(row.get("task_key")).startswith("file:")
         }
-        terminal_rows = conn.execute(
-            "SELECT DISTINCT task_key FROM posts WHERE hub_id = ? AND task_key IS NOT NULL "
-            "AND task_key NOT LIKE 'file:%' AND status IN ('done', 'failed', 'blocked')",
-            (hub_id,),
-        ).fetchall()
-        terminal_keys = {row["task_key"] for row in terminal_rows}
+        from swarlo.sqlite_backend import closed_task_keys
+
+        terminal_keys = closed_task_keys(conn, hub_id)
         task_rows = [
             dict(row)
             for row in conn.execute(
