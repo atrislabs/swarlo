@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 import uuid
 
 import pytest
@@ -83,3 +84,29 @@ def test_hook_says_when_files_are_left_unlocked(repo, monkeypatch):
     git("add", ".")
     result = git("commit", "-m", "3 files")
     assert "1 of 3 files could not be claimed" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS file names must be UTF-8")
+def test_a_name_in_another_encoding_does_not_turn_the_hook_off(repo):
+    path, git, alice, _ = repo
+    alice.claim_file("general", "held.py")
+    (path / "held.py").write_text("changed\n")
+    with open(os.fsencode(path) + b"/caf\xe9.txt", "w") as f:
+        f.write("x")
+    git("add", ".")
+    assert git("commit", "-m", "mixed", check=False).returncode == 1
+
+
+def test_finishing_a_merge_does_not_lock_the_merged_files(repo):
+    path, git, alice, _ = repo
+    main = git("branch", "--show-current").stdout.strip()
+    for branch, text in (("theirs", "one"), (main, "two")):
+        git("checkout", "-q", *(["-b"] if branch == "theirs" else []), branch)
+        (path / "held.py").write_text(text)
+        git("add", ".")
+        git("commit", "-qm", branch, "--no-verify")
+    assert git("merge", "theirs", check=False).returncode
+    (path / "held.py").write_text("both")
+    git("add", ".")
+    git("commit", "-qm", "merged")
+    assert alice.file_claims() == []

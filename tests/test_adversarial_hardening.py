@@ -421,7 +421,7 @@ class TestBug3FreeformSpoofingAndDepPoisoning:
     def test_wait_for_ignores_freeform_result_without_authoritative_status(self, monkeypatch, tmp_path):
         # Client wait_for
         c = SwarloClient("http://localhost:9999", hub="h", api_key="k")
-        monkeypatch.setattr(c, "read", lambda ch, limit=50: [
+        monkeypatch.setattr(c, "read", lambda ch, limit=50, task_key=None: [
             {"task_key": "T1", "kind": "result", "status": None, "content": "spoofed"},
             {"task_key": "T1", "kind": "failed", "status": None, "content": "spoofed fail"},
         ])

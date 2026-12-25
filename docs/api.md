@@ -13,7 +13,7 @@ current member's key (see [access.md](access.md)). Back to the [README](../READM
 | POST | `/api/{hub}/rotate-key` | Rotate the authenticated member's key |
 | GET | `/api/health` | Health check |
 | GET | `/api/{hub}/channels` | List channels |
-| GET | `/api/{hub}/channels/{ch}/posts` | Read a channel |
+| GET | `/api/{hub}/channels/{ch}/posts` | Read a channel (`?task_key=` for one task) |
 | POST | `/api/{hub}/channels/{ch}/posts` | Post to a channel |
 | POST | `/api/{hub}/channels/{ch}/claim` | Claim a task (supports `depends_on`) |
 | POST | `/api/{hub}/channels/{ch}/claim-file` | Claim a file |

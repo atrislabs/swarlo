@@ -34,7 +34,8 @@ _AUTHORITATIVE_DEP_SQL = "((kind = 'claim' AND status IS NOT NULL) OR (kind = 'a
 
 
 # An assignment (aliased a) is live until a newer assignment of the same task
-# replaces it or a later report closes it. A retried failure closes nothing.
+# replaces it or a later report closes it. The latest report decides, and a retried
+# failure closes nothing.
 # The unary + keeps SQLite on the (hub_id, task_key) index; without it the planner
 # can pick a kind or date index and scan the whole hub per assignment.
 _LIVE_ASSIGN_SQL = """(
@@ -44,12 +45,13 @@ _LIVE_ASSIGN_SQL = """(
           AND +n.kind = 'assign' AND +n.assignee_id IS NOT NULL
           AND (+n.created_at, n.rowid) > (a.created_at, a.rowid)
     )
-    AND NOT EXISTS (
-        SELECT 1 FROM posts r WHERE r.hub_id = a.hub_id AND r.task_key = a.task_key
+    AND COALESCE((
+        SELECT r.status = 'failed' AND COALESCE(r.retry_count, 0) > 0
+        FROM posts r WHERE r.hub_id = a.hub_id AND r.task_key = a.task_key
           AND +r.kind != 'claim' AND +r.status IN ('done', 'failed', 'blocked')
           AND +r.created_at >= a.created_at
-          AND NOT (r.status = 'failed' AND COALESCE(r.retry_count, 0) > 0)
-    )
+        ORDER BY +r.created_at DESC, r.rowid DESC LIMIT 1
+    ), 1)
 )"""
 
 
@@ -133,7 +135,17 @@ def _fold_head(content: str | None) -> str:
     """First N chars with digit runs as '#': "1 commit ahead" == "6 commits ahead" heads."""
     return re.sub(r"\d+", "#", (content or "")[:REPEAT_FOLD_PREFIX_CHARS])
 
-SCHEMA = """
+# Finished tasks whose result post the pruner has archived.
+ARCHIVED_DONE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS archived_done (
+    hub_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    done_at TEXT NOT NULL,
+    PRIMARY KEY (hub_id, task_key)
+);
+"""
+
+SCHEMA = ARCHIVED_DONE_SCHEMA + """
 CREATE TABLE IF NOT EXISTS hubs (
     hub_id TEXT PRIMARY KEY
 );
@@ -188,14 +200,6 @@ CREATE TABLE IF NOT EXISTS delivery_receipts (
     request_hash TEXT NOT NULL,
     response_json TEXT NOT NULL,
     PRIMARY KEY (hub_id, member_id, member_created_at, delivery_key)
-);
-
--- Finished tasks whose result post the pruner has archived.
-CREATE TABLE IF NOT EXISTS archived_done (
-    hub_id TEXT NOT NULL,
-    task_key TEXT NOT NULL,
-    done_at TEXT NOT NULL,
-    PRIMARY KEY (hub_id, task_key)
 );
 
 CREATE TABLE IF NOT EXISTS replies (
@@ -893,8 +897,9 @@ class SQLiteBackend(SwarloBackend):
         return sorted(set(DEFAULT_CHANNELS) | active)
 
     async def read_channel(self, hub_id: str, channel: str, limit: int = 10,
-                           include_replies: bool = True) -> list[Post]:
-        """Read recent posts on a channel.
+                           include_replies: bool = True,
+                           task_key: str | None = None) -> list[Post]:
+        """Read recent posts on a channel, or only those about one task.
 
         When include_replies is True (default), eagerly batch-loads replies
         for the returned posts in a single extra query so threads don't die
@@ -902,8 +907,9 @@ class SQLiteBackend(SwarloBackend):
         as a list of dicts (chronological order).
         """
         rows = self.conn.execute(
-            "SELECT * FROM posts WHERE hub_id = ? AND channel = ? ORDER BY created_at DESC LIMIT ?",
-            (hub_id, channel, limit),
+            "SELECT * FROM posts WHERE hub_id = ? AND channel = ? "
+            f"{'AND task_key = ? ' if task_key else ''}ORDER BY created_at DESC LIMIT ?",
+            (hub_id, channel, *([task_key] if task_key else []), limit),
         ).fetchall()
         posts = [self._row_to_post(r) for r in rows]
         if include_replies and posts:
@@ -1265,9 +1271,16 @@ class SQLiteBackend(SwarloBackend):
                     "AND json_extract(metadata, '$.pending_assignee') = ?",
                     (hub_id, task_key, member.member_id),
                 ).fetchone()
+                if not pending and conn.execute(
+                    "SELECT 1 FROM posts WHERE hub_id = ? AND task_key = ? AND kind = 'claim' AND status = 'open'",
+                    (hub_id, task_key),
+                ).fetchone():
+                    # Say who holds the task before saying what it waits for.
+                    raise sqlite3.IntegrityError("task already claimed")
                 # The reservation goes stale after 30 minutes; the assignment keeps its dependencies.
                 source = pending or conn.execute(
-                    f"SELECT a.depends_on FROM posts a WHERE a.hub_id = ? AND a.task_key = ? AND {_LIVE_ASSIGN_SQL}",
+                    "SELECT a.depends_on FROM posts a WHERE a.hub_id = ? AND a.task_key = ? "
+                    f"AND a.assignee_id IS NOT NULL AND {_LIVE_ASSIGN_SQL}",
                     (hub_id, task_key),
                 ).fetchone()
                 effective_deps = depends_on

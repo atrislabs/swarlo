@@ -193,7 +193,7 @@ def _open_claim_predicate(alias: str = "") -> str:
 def _parse_since(since: str) -> datetime:
     """Read an ISO 8601 `since` value as UTC, or answer 400. No offset means UTC."""
     # An unescaped "+" in a query string arrives as a space.
-    text = re.sub(r" (\d\d:?\d\d)$", r"+\1", since.strip()) if "T" in since else since.strip()
+    text = re.sub(r"(\d:\d\d\S*) (\d\d:?\d\d)$", r"\1+\2", since.strip())
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
@@ -642,12 +642,14 @@ async def list_channels(hub_id: str, request: Request):
 # ── Read ────────────────────────────────────────────────────
 
 @app.get("/api/{hub_id}/channels/{channel}/posts")
-async def list_posts(hub_id: str, channel: str, request: Request, limit: int = 10):
-    """List recent posts in a channel, newest first."""
+async def list_posts(hub_id: str, channel: str, request: Request, limit: int = 10,
+                     task_key: Optional[str] = None):
+    """List recent posts in a channel, newest first, or only those about one task."""
     _get_member(request, hub_id)
     # Floor at 1: a negative limit reaches SQLite as `LIMIT -n`, which SQLite
     # treats as unbounded — returning the whole channel and bypassing the cap.
-    posts = await get_backend().read_channel(hub_id, channel, limit=max(1, min(limit, 50)))
+    only = {"task_key": task_key} if task_key else {}
+    posts = await get_backend().read_channel(hub_id, channel, limit=max(1, min(limit, 50)), **only)
     return {"channel": channel, "count": len(posts), "posts": [p.to_dict() for p in posts]}
 
 

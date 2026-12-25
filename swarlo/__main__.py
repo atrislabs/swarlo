@@ -2974,7 +2974,7 @@ fi
             status, body = _request(
                 "GET",
                 f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/"
-                f"{channel_path}/posts?limit=50",
+                f"{channel_path}/posts?limit=50&task_key={urllib.parse.quote(task_key, safe='')}",
                 api_key=runtime["api_key"],
             )
             if status != 200:

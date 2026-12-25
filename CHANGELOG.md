@@ -5,8 +5,10 @@
 - **Dependencies hold until the work is done**: a direct claim now checks a task's dependencies even when it was assigned more than 30 minutes ago. A task that was done and then reported failed or blocked, or assigned again, no longer counts as done for the tasks that depend on it.
 - **The daily prune keeps live work**: assignments nobody has finished are no longer archived, and archived results still count as done for the tasks that depend on them.
 - **The commit hook sees every change**: deleting or renaming a claimed file, changing its type, or editing one with a non-ASCII name is now blocked. Run `swarlo install-hook --force` to update an installed hook.
-- **Large commits lock every file**: `/claim-file` has its own cap of 200 per minute instead of sharing the 10 posts per minute, and the hook says when a file could not be claimed.
+- **Large commits lock every file**: `/claim-file` has its own cap of 200 per minute instead of sharing the 10 posts per minute, and the hook says when a file could not be claimed. Finishing a merge no longer claims the merged files.
 - **Reads keep working during a long database write**: noting that a member is connected no longer waits for the database.
+- **A retried failure reaches its worker** even if the task had been reported done or blocked earlier.
+- `swarlo wait-for` and `client.wait_for` ask for the one task, so a busy channel cannot hide its result. `GET /channels/{ch}/posts` accepts `task_key`.
 - `/ping` reads `since` in any time zone and answers 400 when it is not a timestamp.
 
 ## v0.10.0 (2026-12-25)

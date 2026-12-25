@@ -8,8 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from swarlo import server
+from swarlo.client import SwarloClient
 from swarlo.gc import archive_posts
-from swarlo.sqlite_backend import SQLiteBackend
+from swarlo.sqlite_backend import SQLiteBackend, done_task_keys
 from swarlo.types import Member
 
 HUB = "hub-1"
@@ -131,6 +132,66 @@ async def test_new_failure_outranks_an_archived_result(backend, tmp_path):
     _age(backend, "schema", days=40)
     archive_posts(backend.db_path, tmp_path / "arc", HUB)
     assert await _ready(backend, BEN) == []
+
+
+@pytest.mark.parametrize("deps", [None, ["never"]])
+def test_an_ordinary_post_cannot_change_a_tasks_dependencies(web, backend, deps):
+    assign = {"task_key": "launch", "assignee_id": "ana", "content": "Go", "depends_on": ["review"]}
+    assert web.post(f"/api/{HUB}/channels/ops/assign", headers=_auth(BOSS), json=assign).status_code == 201
+    _age(backend, "launch", minutes=31)
+    post = {"content": "hi", "kind": "assign", "task_key": "launch", "depends_on": deps}
+    assert web.post(f"/api/{HUB}/channels/ops/posts", headers=_auth(BEN), json=post).status_code == 201
+
+    refused = web.post(f"/api/{HUB}/channels/ops/claim", headers=_auth(BEN),
+                       json={"task_key": "launch", "content": "Mine"})
+    assert refused.status_code == 409
+    assert "review" in refused.json()["detail"]["message"]
+    assert "never" not in refused.json()["detail"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["done", "blocked"])
+async def test_retried_failure_returns_to_its_worker(backend, first):
+    await backend.assign(HUB, BOSS, "ops", "schema", ANA.member_id, "Build")
+    await _report(backend, ANA, "schema", first)
+    await backend.report(HUB, ANA, "ops", "schema", "failed", "Broken")
+    assert await _ready(backend, ANA) == []
+    assert await backend.retry_failed(HUB) == ["schema"]
+    assert await _ready(backend, ANA) == ["schema"]
+
+
+@pytest.mark.asyncio
+async def test_refused_claim_names_the_holder_before_the_dependency(backend):
+    await _report(backend, ANA, "schema", "done")
+    await backend.assign(HUB, BOSS, "ops", "api", BEN.member_id, "Build", depends_on=["schema"])
+    assert (await backend.claim(HUB, BEN, "ops", "api", "On it")).claimed
+    await backend.report(HUB, ANA, "ops", "schema", "failed", "Broken")
+    refused = await backend.claim(HUB, ANA, "ops", "api", "Mine")
+    assert refused.existing_claim.member_id == BEN.member_id
+
+
+@pytest.mark.asyncio
+async def test_first_prune_after_an_upgrade_learns_from_old_archives(backend, tmp_path):
+    for key in ("schema", "broken"):
+        await _report(backend, ANA, key, "done")
+    await backend.report(HUB, ANA, "ops", "broken", "failed", "Not right")
+    for key in ("schema", "broken"):
+        _age(backend, key, days=40)
+    archive_posts(backend.db_path, tmp_path / "arc", HUB)
+    backend.conn.execute("DROP TABLE archived_done")  # as an older version left it
+
+    archive_posts(backend.db_path, tmp_path / "arc", HUB)
+    assert done_task_keys(backend.conn, HUB, ["schema", "broken"]) == {"schema"}
+
+
+def test_wait_for_finds_a_result_behind_many_file_locks(web, backend):
+    for path, body in (("claim", {"content": "x"}), ("report", {"content": "x", "status": "done"})):
+        web.post(f"/api/{HUB}/channels/general/{path}", headers=_auth(ANA), json={"task_key": "job", **body})
+    for i in range(60):
+        web.post(f"/api/{HUB}/channels/general/claim-file", headers=_auth(BEN), json={"file_path": f"f{i}"})
+    client = SwarloClient("http://hub", hub=HUB)
+    client._request = lambda method, path, body=None: web.request(method, path, headers=_auth(BEN)).json()
+    assert client.wait_for("job", timeout=1, poll_interval=0.1)["status"] == "done"
 
 
 def test_reads_do_not_wait_for_another_programs_write(web, backend):

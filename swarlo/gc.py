@@ -89,7 +89,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .sqlite_backend import _LIVE_ASSIGN_SQL, create_private, done_task_keys
+from .sqlite_backend import _LIVE_ASSIGN_SQL, ARCHIVED_DONE_SCHEMA, create_private, done_task_keys
 
 _TABLES = ("posts", "replies")
 _MONTH_RE = re.compile(r"\d{4}-\d{2}")
@@ -130,6 +130,36 @@ def _ensure_archive_schema(conn: sqlite3.Connection) -> None:
                                 r"CREATE \1INDEX IF NOT EXISTS arc.", sql))
 
 
+def _recall_done(conn: sqlite3.Connection, hub: str, archive_dir: Path) -> None:
+    """Fill ``archived_done`` once from archives written before it existed."""
+    if conn.execute("SELECT 1 FROM main.archived_done WHERE hub_id = ? LIMIT 1", (hub,)).fetchone():
+        return
+    events: list[tuple[str, str, str]] = []
+    for path in archive_dir.glob(f"{_sanitize_archive_hub(hub)}-????-??.db"):
+        arc = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            have = {r[1] for r in arc.execute("PRAGMA table_info(posts)")}
+            assigned = "kind = 'assign' AND assignee_id IS NOT NULL" if "assignee_id" in have else "0"
+            events += arc.execute(
+                f"SELECT created_at, task_key, CASE WHEN {assigned} THEN 'assigned' ELSE status END "
+                f"FROM posts WHERE hub_id = ? AND task_key IS NOT NULL AND (({assigned}) "
+                "OR (kind != 'claim' AND status IN ('done', 'failed', 'blocked'))) ORDER BY created_at, rowid",
+                (hub,),
+            ).fetchall()
+        except sqlite3.DatabaseError:
+            pass  # a damaged old archive must not stop the prune
+        finally:
+            arc.close()
+    latest = {key: (at, state) for at, key, state in sorted(events, key=lambda e: e[0])}
+    # One transaction: a half-filled table would look finished to the next run.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            "INSERT OR IGNORE INTO main.archived_done (hub_id, task_key, done_at) VALUES (?, ?, ?)",
+            [(hub, key, at) for key, (at, state) in latest.items() if state == "done"],
+        )
+
+
 def _remember_done(conn: sqlite3.Connection, hub: str) -> None:
     """Record which tasks in temp.gc_ids are finished, before their posts go."""
     latest = dict(conn.execute(
@@ -157,6 +187,9 @@ def archive_posts(db_path, archive_dir, hub: str, days: int = 30) -> dict[Path, 
     conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
+        # The first prune after an upgrade can run before the server opens the database.
+        conn.execute(ARCHIVED_DONE_SCHEMA)
+        _recall_done(conn, hub, archive_dir)
         rows = conn.execute(
             "SELECT post_id, substr(created_at, 1, 7) FROM posts a "
             "WHERE hub_id = ? AND created_at < ? "

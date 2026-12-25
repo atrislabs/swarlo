@@ -122,9 +122,11 @@ class SwarloClient:
         result = self._request("GET", f"/api/{self.hub}/summary?limit={limit}")
         return result.get("summary", "")
 
-    def read(self, channel: str = "general", limit: int = 10) -> list[dict]:
-        """Read recent posts from a channel."""
-        result = self._request("GET", f"/api/{self.hub}/channels/{channel}/posts?limit={limit}")
+    def read(self, channel: str = "general", limit: int = 10,
+             task_key: str | None = None) -> list[dict]:
+        """Read recent posts from a channel, or only those about one task."""
+        only = f"&task_key={quote(task_key, safe='')}" if task_key else ""
+        result = self._request("GET", f"/api/{self.hub}/channels/{channel}/posts?limit={limit}{only}")
         return result.get("posts", [])
 
     def replay(self, since: str, channel: str | None = None, limit: int = 200) -> list[dict]:
@@ -542,7 +544,7 @@ class SwarloClient:
         import time as _time
         deadline = _time.monotonic() + timeout
         while _time.monotonic() < deadline:
-            posts = self.read(channel, limit=50)
+            posts = self.read(channel, limit=50, task_key=task_key)
             for p in posts:
                 if p.get("task_key") != task_key:
                     continue
