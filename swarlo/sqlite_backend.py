@@ -15,7 +15,6 @@ import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional
 
 from .backend import DeliveryAuthorizationExpired, DeliveryConflict, SwarloBackend
@@ -1230,24 +1229,6 @@ class SQLiteBackend(SwarloBackend):
                 existing_claim=existing[0] if existing else None,
                 message=f"Already claimed by {existing[0].member_name}" if existing else "Claim conflict",
             )
-
-    async def _unmet_deps(self, hub_id: str, deps: list[str]) -> list[str]:
-        """Return the subset of deps whose task_keys have no done post yet.
-
-        A dep is "met" iff some post with that task_key has status='done'.
-        Anything else (no post, open claim, failed, etc.) counts as unmet.
-        Single query — no per-dep round trip.
-        """
-        if not deps:
-            return []
-        placeholders = ",".join("?" * len(deps))
-        rows = self.conn.execute(
-            f"SELECT DISTINCT task_key FROM posts "
-            f"WHERE hub_id = ? AND task_key IN ({placeholders}) AND status = 'done'",
-            (hub_id, *deps),
-        ).fetchall()
-        done_set = {r["task_key"] for r in rows}
-        return [d for d in deps if d not in done_set]
 
     def _explain_blocked_deps(self, hub_id: str, blocked: list[str]) -> str:
         """Render a human-readable explanation of why blocked deps aren't met.

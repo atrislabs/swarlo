@@ -721,22 +721,7 @@ def test_cycle_detection_rejects_three_hop_cycle(live_server):
     bob.join("bob", "human", name="Bob", invite_token=alice.create_invite()["invite_token"])
 
     # Pre-populate a chain of open (not-yet-done) claims so the cycle check
-    # walks through them. Use direct POST to bypass the "deps must be done"
-    # check — that check runs AFTER cycle detection.
-    import urllib.request
-    import json as _json
-    def _post(path, body):
-        req = urllib.request.Request(
-            f"{live_server}{path}",
-            data=_json.dumps(body).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {bob.api_key}",
-            },
-            method="POST",
-        )
-        return urllib.request.urlopen(req).read()
-
+    # walks through them.
     # We need posts with depends_on set but whose target isn't done yet.
     # Create them as kind='assign' (not claim) so the "deps must be done"
     # check doesn't fire, but the cycle-walker still sees them.

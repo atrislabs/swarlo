@@ -7,7 +7,7 @@ import tempfile
 import threading
 import pytest
 
-from swarlo.types import Member, Post, ClaimResult
+from swarlo.types import Member
 from swarlo.sqlite_backend import SQLiteBackend
 
 
