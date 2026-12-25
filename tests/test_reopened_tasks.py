@@ -1,5 +1,9 @@
 """A task that failed or was blocked must reach the next worker when it is reopened."""
 
+import asyncio
+import threading
+from contextlib import contextmanager
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -126,3 +130,49 @@ def test_live_assignment_lookup_uses_the_task_key_index(backend):
     for alias in ("n", "r"):
         [step] = [d for d in plan if d.startswith(f"SEARCH {alias} ")]
         assert "(hub_id=? AND task_key=?" in step
+
+
+@pytest.mark.parametrize("status", ["failed", "blocked", "done"])
+@pytest.mark.parametrize("two_servers", [False, True])
+def test_reassignment_that_waited_for_the_report_reaches_the_new_worker(backend, tmp_path, status, two_servers):
+    """The assignment arrives first but has to wait until the old worker's report is saved."""
+    asyncio.run(backend.claim(HUB, ANA, "ops", "t-1", "On it"))
+    other = SQLiteBackend(str(tmp_path / "hub.db")) if two_servers else backend
+    assert other.get_member(HUB, "ben")  # connect before the lock is held
+    real_write, waiting, saved = other._write, threading.Event(), threading.Event()
+    boss_thread = None
+
+    @contextmanager
+    def write_after_report(*args, **kwargs):
+        if threading.current_thread() is boss_thread:
+            waiting.set()
+            assert saved.wait(5)
+        with real_write(*args, **kwargs):
+            yield
+
+    other._write = write_after_report
+    results = []
+    boss_thread = threading.Thread(
+        target=lambda: results.append(asyncio.run(other.assign(HUB, BOSS, "ops", "t-1", "ben", "Do it")))
+    )
+    boss_thread.start()
+    try:
+        assert waiting.wait(5)
+        asyncio.run(backend.report(HUB, ANA, "ops", "t-1", status, "report"))
+    finally:
+        saved.set()
+        boss_thread.join(5)
+        if two_servers:
+            other.close()
+    assert results[0].claimed
+    assert asyncio.run(_ready(backend, BEN)) == ["t-1"]
+
+
+@pytest.mark.asyncio
+async def test_retrying_a_task_nobody_picked_up_does_not_spend_the_cap(backend):
+    await _finish(backend, ANA, "failed")
+    assert [await backend.retry_failed(HUB, max_retries=2) for _ in range(4)] == [["t-1"], [], [], []]
+    await _finish(backend, ANA, "failed")
+    assert await backend.retry_failed(HUB, max_retries=2) == ["t-1"]
+    await _finish(backend, ANA, "failed")
+    assert await backend.retry_failed(HUB, max_retries=2) == []
