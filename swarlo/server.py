@@ -148,6 +148,9 @@ TEST_BOT_NAME_RE = re.compile(r"(?:^|[^a-z0-9])test(?:[^a-z0-9]|$)", re.IGNORECA
 # resets it, which is fine for a noise guard.
 POST_RATE_LIMIT_PER_MINUTE = 10
 POST_RATE_WINDOW_SECONDS = 60.0
+# File locks have their own cap, so a large commit can lock every file it
+# touches and the member can still report afterwards.
+FILE_CLAIM_RATE_LIMIT_PER_MINUTE = 200
 TASK_POST_RATE_LIMIT_PER_MINUTE = 2
 TASK_POST_RATE_KINDS = {"status", "result", "failed"}
 # Registration rate limit per client IP per minute.
@@ -185,6 +188,19 @@ def _open_claim_predicate(alias: str = "") -> str:
         f"AND COALESCE(json_extract({prefix}metadata, '$.heartbeat_at'), "
         f"{prefix}created_at) >= ?"
     )
+
+
+def _parse_since(since: str) -> datetime:
+    """Read an ISO 8601 `since` value as UTC, or answer 400. No offset means UTC."""
+    # An unescaped "+" in a query string arrives as a space.
+    text = re.sub(r"(\d:\d\d\S*) (\d\d:?\d\d)$", r"\1+\2", since.strip())
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise HTTPException(400, f"since is not a valid ISO8601 timestamp: {since!r}") from None
 
 
 def _bounded_replay_since(since: str) -> str:
@@ -298,16 +314,7 @@ def _get_member(request: Request, hub_id: str) -> Member:
         raise HTTPException(401, "Invalid API key")
     if member.hub_id != hub_id:
         raise HTTPException(403, "Member does not belong to this hub")
-    # Bump last_seen on every authenticated call
-    try:
-        conn = be.conn
-        with be._write_lock, conn:
-            conn.execute(
-                "UPDATE members SET last_seen = ? WHERE member_id = ? AND hub_id = ?",
-                (datetime.now(timezone.utc).isoformat(), member.member_id, member.hub_id),
-            )
-    except Exception:
-        pass  # best-effort, don't break auth
+    be.bump_last_seen(member)
     return member
 
 
@@ -396,7 +403,10 @@ def _spend_post_slot(hub_id: str, member_id: str,
     minute, plus two task-bound status/result/failed posts per task and kind.
     Only reached after dedupe, so an idempotent retry never spends a slot."""
     now = time.monotonic()
-    key = (hub_id, member_id)
+    file_lock = kind == "file-claim"
+    limit = FILE_CLAIM_RATE_LIMIT_PER_MINUTE if file_lock else POST_RATE_LIMIT_PER_MINUTE
+    # A member id cannot contain a NUL, so the two windows never share a key.
+    key = (hub_id, f"{member_id}\0files" if file_lock else member_id)
     attempts = _post_attempts.get(key)
     if attempts is None:
         attempts = _post_attempts[key] = deque()
@@ -417,9 +427,9 @@ def _spend_post_slot(hub_id: str, member_id: str,
             task_attempts.popleft()
         if len(task_attempts) >= TASK_POST_RATE_LIMIT_PER_MINUTE:
             raise HTTPException(429, "Rate limit: too many posts for this task and kind")
-    if len(attempts) >= POST_RATE_LIMIT_PER_MINUTE:
+    if len(attempts) >= limit:
         raise HTTPException(
-            429, f"Rate limit: at most {POST_RATE_LIMIT_PER_MINUTE} posts per minute")
+            429, f"Rate limit: at most {limit} {'file claims' if file_lock else 'posts'} per minute")
     attempts.append(now)
     if task_attempts is not None:
         task_attempts.append(now)
@@ -632,12 +642,14 @@ async def list_channels(hub_id: str, request: Request):
 # ── Read ────────────────────────────────────────────────────
 
 @app.get("/api/{hub_id}/channels/{channel}/posts")
-async def list_posts(hub_id: str, channel: str, request: Request, limit: int = 10):
-    """List recent posts in a channel, newest first."""
+async def list_posts(hub_id: str, channel: str, request: Request, limit: int = 10,
+                     task_key: Optional[str] = None):
+    """List recent posts in a channel, newest first, or only those about one task."""
     _get_member(request, hub_id)
     # Floor at 1: a negative limit reaches SQLite as `LIMIT -n`, which SQLite
     # treats as unbounded — returning the whole channel and bypassing the cap.
-    posts = await get_backend().read_channel(hub_id, channel, limit=max(1, min(limit, 50)))
+    only = {"task_key": task_key} if task_key else {}
+    posts = await get_backend().read_channel(hub_id, channel, limit=max(1, min(limit, 50)), **only)
     return {"channel": channel, "count": len(posts), "posts": [p.to_dict() for p in posts]}
 
 
@@ -801,7 +813,7 @@ async def claim_file(hub_id: str, channel: str, body: FileClaimRequest, request:
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     task_key = f"file:{body.file_path}"
-    _enforce_post_rate_limit(hub_id, member.member_id, task_key, "claim")
+    _enforce_post_rate_limit(hub_id, member.member_id, task_key, "file-claim")
     try:
         result = await get_backend().claim(hub_id, member, channel, task_key, desc)
     except ValueError as exc:
@@ -988,8 +1000,10 @@ async def ping(hub_id: str, member_id: str, request: Request,
     be = get_backend()
 
     # Default: since last 15 minutes
-    if not since:
-        from datetime import datetime, timezone, timedelta
+    if since:
+        # Posts are stored in UTC and compared as text.
+        since = _parse_since(since).isoformat()
+    else:
         since = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
 
     # Count new posts since last check

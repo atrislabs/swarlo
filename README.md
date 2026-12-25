@@ -96,7 +96,8 @@ while task:
 
 `swarlo install-hook` writes `.git/hooks/pre-commit`. On each commit it asks the server which files
 are claimed. If someone else holds a staged file, the commit stops and names them. Otherwise it
-claims the unclaimed staged files for you, so the next person finds out. Set
+claims the unclaimed staged files for you, so the next person finds out. Deleting or renaming a
+file counts as changing it. The hook says so if it could not claim every file. Set
 `SWARLO_HOOK_AUTO_CLAIM=0` to turn that off.
 
 If the server cannot be reached, the hook warns and lets the commit through. To claim a file

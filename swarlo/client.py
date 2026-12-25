@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 
 class SwarloClient:
@@ -121,9 +122,11 @@ class SwarloClient:
         result = self._request("GET", f"/api/{self.hub}/summary?limit={limit}")
         return result.get("summary", "")
 
-    def read(self, channel: str = "general", limit: int = 10) -> list[dict]:
-        """Read recent posts from a channel."""
-        result = self._request("GET", f"/api/{self.hub}/channels/{channel}/posts?limit={limit}")
+    def read(self, channel: str = "general", limit: int = 10,
+             task_key: str | None = None) -> list[dict]:
+        """Read recent posts from a channel, or only those about one task."""
+        only = f"&task_key={quote(task_key, safe='')}" if task_key else ""
+        result = self._request("GET", f"/api/{self.hub}/channels/{channel}/posts?limit={limit}{only}")
         return result.get("posts", [])
 
     def replay(self, since: str, channel: str | None = None, limit: int = 200) -> list[dict]:
@@ -157,7 +160,6 @@ class SwarloClient:
 
     def remove_member(self, member_id: str) -> dict:
         """Remove a single member from the hub by id."""
-        from urllib.parse import quote
         return self._request("DELETE", f"/api/{self.hub}/members/{quote(member_id, safe='')}")
 
     def prune(self, stale_minutes: int = 60) -> dict:
@@ -294,7 +296,6 @@ class SwarloClient:
 
     def replies(self, post_id: str) -> list[dict]:
         """List all replies to a post, oldest first."""
-        from urllib.parse import quote
         result = self._request("GET", f"/api/{self.hub}/posts/{quote(post_id, safe='')}/replies")
         return result.get("replies", [])
 
@@ -344,7 +345,6 @@ class SwarloClient:
         """Per-agent XP leaderboard."""
         query = f"limit={max(1, min(int(limit), 500))}"
         if member_id:
-            from urllib.parse import quote
             query += f"&member_id={quote(member_id, safe='')}"
         return self._request("GET", f"/api/{self.hub}/xp?{query}")
 
@@ -358,7 +358,6 @@ class SwarloClient:
 
     def handoff_trail(self, task_key: str, depth: int = 3) -> dict:
         """Walk depends_on backward from task_key (BFS)."""
-        from urllib.parse import quote
         key = quote(task_key, safe="")
         d = max(1, min(int(depth), 10))
         return self._request("GET", f"/api/{self.hub}/handoff_trail/{key}?depth={d}")
@@ -375,12 +374,10 @@ class SwarloClient:
 
     def git_commit(self, commit_hash: str) -> dict:
         """Get metadata for one commit by hash. Raises SwarloError(404) if unknown."""
-        from urllib.parse import quote
         return self._request("GET", f"/api/{self.hub}/git/commits/{quote(commit_hash, safe='')}")
 
     def git_children(self, commit_hash: str) -> list[dict]:
         """List the direct child commits of a given commit hash."""
-        from urllib.parse import quote
         return self._request("GET", f"/api/{self.hub}/git/commits/{quote(commit_hash, safe='')}/children")
 
     def git_leaves(self) -> list[dict]:
@@ -389,7 +386,6 @@ class SwarloClient:
 
     def git_lineage(self, commit_hash: str) -> list[dict]:
         """Walk the ancestor chain from a commit back to root, newest first."""
-        from urllib.parse import quote
         return self._request("GET", f"/api/{self.hub}/git/commits/{quote(commit_hash, safe='')}/lineage")
 
     def git_push(self, bundle: bytes) -> dict:
@@ -402,12 +398,10 @@ class SwarloClient:
     def git_fetch(self, commit_hash: str) -> bytes:
         """Download the git bundle for a commit as raw bytes (feed to `git bundle`).
         Raises SwarloError(404) if the commit isn't in the store."""
-        from urllib.parse import quote
         return self._request_bytes("GET", f"/api/{self.hub}/git/fetch/{quote(commit_hash, safe='')}")
 
     def git_diff(self, hash_a: str, hash_b: str) -> str:
         """Get the plaintext diff between two commits in the shared DAG."""
-        from urllib.parse import quote
         raw = self._request_bytes(
             "GET",
             f"/api/{self.hub}/git/diff/{quote(hash_a, safe='')}/{quote(hash_b, safe='')}",
@@ -437,7 +431,7 @@ class SwarloClient:
         """
         params = []
         if since:
-            params.append(f"since={since}")
+            params.append(f"since={quote(since, safe='')}")
         if include:
             params.append(f"include={include}")
         suffix = ("?" + "&".join(params)) if params else ""
@@ -550,7 +544,7 @@ class SwarloClient:
         import time as _time
         deadline = _time.monotonic() + timeout
         while _time.monotonic() < deadline:
-            posts = self.read(channel, limit=50)
+            posts = self.read(channel, limit=50, task_key=task_key)
             for p in posts:
                 if p.get("task_key") != task_key:
                     continue

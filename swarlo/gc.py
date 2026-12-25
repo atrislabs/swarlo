@@ -3,13 +3,15 @@
 Move old board posts out of a live swarlo database into monthly archives.
 
 archive_posts(db_path, archive_dir, hub, days=30)
-    Every post in ``hub`` created more than ``days`` ago, except open claims,
-    is copied together with all of its replies into
+    Every post in ``hub`` created more than ``days`` ago, except open claims
+    and assignments nobody has finished, is copied together with all of its replies into
     ``archive_dir/<hub>-<YYYY-MM>.db``, where YYYY-MM is the post's own
     creation month. Archive tables are created from the live database's own
     CREATE statements, so the schema matches exactly. Once the copy is
     committed, the archive is re-counted; only if every selected post is
     there are the posts and their replies deleted from the live database.
+    Finished tasks are noted in ``archived_done``, so work that depends on
+    them can still start.
 
     Copies use INSERT OR IGNORE, so a run interrupted between copy and delete
     is safe to repeat. Returns ``{archive_path: posts_archived}``.
@@ -81,13 +83,16 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .sqlite_backend import create_private
+from .sqlite_backend import _LIVE_ASSIGN_SQL, SQLiteBackend, create_private, done_task_keys
+
+logger = logging.getLogger("swarlo.gc")
 
 _TABLES = ("posts", "replies")
 _MONTH_RE = re.compile(r"\d{4}-\d{2}")
@@ -128,16 +133,78 @@ def _ensure_archive_schema(conn: sqlite3.Connection) -> None:
                                 r"CREATE \1INDEX IF NOT EXISTS arc.", sql))
 
 
+def _recall_done(conn: sqlite3.Connection, hub: str, archive_dir: Path) -> None:
+    """Fill ``archived_done`` once from archives written before it existed."""
+    if conn.execute("SELECT 1 FROM main.archived_done WHERE hub_id = ? LIMIT 1", (hub,)).fetchone():
+        return
+    events: list[tuple[str, str, str]] = []
+    for path in archive_dir.glob(f"{_sanitize_archive_hub(hub)}-????-??.db"):
+        arc = None
+        try:
+            arc = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            have = {r[1] for r in arc.execute("PRAGMA table_info(posts)")}
+            assigned = "kind = 'assign' AND assignee_id IS NOT NULL" if "assignee_id" in have else "0"
+            events += arc.execute(
+                f"SELECT created_at, task_key, CASE WHEN {assigned} THEN 'assigned' ELSE status END "
+                f"FROM posts WHERE hub_id = ? AND task_key IS NOT NULL AND (({assigned}) "
+                "OR (kind != 'claim' AND status IN ('done', 'failed', 'blocked'))) ORDER BY created_at, rowid",
+                (hub,),
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            # One damaged archive must not stop the prune.
+            logger.warning("Could not read finished tasks from %s: %s", path, exc)
+        finally:
+            if arc is not None:
+                arc.close()
+    latest = {key: (at, state) for at, key, state in sorted(events, key=lambda e: e[0])}
+    # One transaction: a half-filled table would look finished to the next run.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            "INSERT OR IGNORE INTO main.archived_done (hub_id, task_key, done_at) VALUES (?, ?, ?)",
+            [(hub, key, at) for key, (at, state) in latest.items() if state == "done"],
+        )
+
+
+def _remember_done(conn: sqlite3.Connection, hub: str) -> None:
+    """Record which tasks in temp.gc_ids are finished, before their posts go."""
+    latest = dict(conn.execute(
+        "SELECT task_key, MAX(created_at) FROM main.posts "
+        "WHERE post_id IN (SELECT post_id FROM temp.gc_ids) AND task_key IS NOT NULL GROUP BY task_key"
+    ).fetchall())
+    keys = list(latest)
+    for i in range(0, len(keys), 500):
+        batch = keys[i:i + 500]
+        done = done_task_keys(conn, hub, batch)
+        for key in batch:
+            if key in done:
+                conn.execute(
+                    "INSERT INTO main.archived_done (hub_id, task_key, done_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT (hub_id, task_key) DO UPDATE SET done_at = MAX(done_at, excluded.done_at)",
+                    (hub, key, latest[key]),
+                )
+            else:
+                conn.execute("DELETE FROM main.archived_done WHERE hub_id = ? AND task_key = ?", (hub, key))
+
+
 def archive_posts(db_path, archive_dir, hub: str, days: int = 30) -> dict[Path, int]:
     archive_dir = Path(archive_dir)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    # The first prune after an upgrade can run before the server opens the database.
+    upgrade = SQLiteBackend(str(db_path))
+    try:
+        upgrade.conn
+    finally:
+        upgrade.close()
     conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=5000")
+        _recall_done(conn, hub, archive_dir)
         rows = conn.execute(
-            "SELECT post_id, substr(created_at, 1, 7) FROM posts "
+            "SELECT post_id, substr(created_at, 1, 7) FROM posts a "
             "WHERE hub_id = ? AND created_at < ? "
-            "AND NOT (kind = 'claim' AND status = 'open')",
+            "AND NOT (kind = 'claim' AND status = 'open') "
+            f"AND NOT (a.assignee_id IS NOT NULL AND {_LIVE_ASSIGN_SQL})",
             (hub, cutoff),
         ).fetchall()
         by_month: dict[str, list[str]] = {}
@@ -180,7 +247,8 @@ def archive_posts(db_path, archive_dir, hub: str, days: int = 30) -> dict[Path, 
                         f"{path}: archived {copied} of {len(ids)} posts; live db left untouched"
                     )
 
-                conn.execute("BEGIN")
+                conn.execute("BEGIN IMMEDIATE")
+                _remember_done(conn, hub)
                 for table in ("replies", "posts"):
                     conn.execute(
                         f"DELETE FROM main.{table} "
