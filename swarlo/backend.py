@@ -32,7 +32,9 @@ class SwarloBackend(ABC):
     async def list_channels(self, hub_id: str) -> list[str]: ...
 
     @abstractmethod
-    async def read_channel(self, hub_id: str, channel: str, limit: int = 10) -> list[Post]: ...
+    async def read_channel(self, hub_id: str, channel: str, limit: int = 10,
+                           include_replies: bool = True,
+                           task_key: Optional[str] = None) -> list[Post]: ...
 
     @abstractmethod
     async def create_post(self, hub_id: str, member: Member, channel: str,

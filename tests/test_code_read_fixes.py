@@ -180,6 +180,8 @@ async def test_first_prune_after_an_upgrade_learns_from_old_archives(backend, tm
     archive_posts(backend.db_path, tmp_path / "arc", HUB)
     backend.conn.execute("DROP TABLE archived_done")  # as an older version left it
 
+    (tmp_path / "arc" / f"{HUB}-2020-01.db").symlink_to("missing.db")
+
     archive_posts(backend.db_path, tmp_path / "arc", HUB)
     assert done_task_keys(backend.conn, HUB, ["schema", "broken"]) == {"schema"}
 

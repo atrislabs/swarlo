@@ -135,17 +135,7 @@ def _fold_head(content: str | None) -> str:
     """First N chars with digit runs as '#': "1 commit ahead" == "6 commits ahead" heads."""
     return re.sub(r"\d+", "#", (content or "")[:REPEAT_FOLD_PREFIX_CHARS])
 
-# Finished tasks whose result post the pruner has archived.
-ARCHIVED_DONE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS archived_done (
-    hub_id TEXT NOT NULL,
-    task_key TEXT NOT NULL,
-    done_at TEXT NOT NULL,
-    PRIMARY KEY (hub_id, task_key)
-);
-"""
-
-SCHEMA = ARCHIVED_DONE_SCHEMA + """
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS hubs (
     hub_id TEXT PRIMARY KEY
 );
@@ -200,6 +190,14 @@ CREATE TABLE IF NOT EXISTS delivery_receipts (
     request_hash TEXT NOT NULL,
     response_json TEXT NOT NULL,
     PRIMARY KEY (hub_id, member_id, member_created_at, delivery_key)
+);
+
+-- Finished tasks whose result post the pruner has archived.
+CREATE TABLE IF NOT EXISTS archived_done (
+    hub_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    done_at TEXT NOT NULL,
+    PRIMARY KEY (hub_id, task_key)
 );
 
 CREATE TABLE IF NOT EXISTS replies (
