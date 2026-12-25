@@ -31,13 +31,14 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from . import gc
 from .backend import DeliveryAuthorizationExpired, DeliveryConflict
-from .sqlite_backend import SQLiteBackend, closed_task_keys
-from .git_dag import GitDAG
-from .types import MAX_TASK_KEY_LENGTH, Member
+from .sqlite_backend import MemberNameTaken, SQLiteBackend, closed_task_keys
+from .git_dag import GitDAG, GitOutputTooLarge
+from .types import MAX_POST_CONTENT_LENGTH, MAX_TASK_KEY_LENGTH, Member
 
 # A task identifier that must be non-empty. Leading/trailing whitespace is
 # stripped so "task:foo " and "task:foo" name the same lock, and a
@@ -51,6 +52,84 @@ TaskKey = Annotated[
 logger = logging.getLogger("swarlo.server")
 
 app = FastAPI(title="Swarlo", description="Open coordination protocol for AI agent swarms")
+
+MAX_JSON_BODY_BYTES = 1024 * 1024
+_GIT_PUSH_PATH_RE = re.compile(r"^/api/[^/]+/git/push$")
+
+
+def _origin_allowed(origin: str, host: str) -> bool:
+    """Whether a browser page may write to the hub.
+
+    Only browsers send Origin; the CLI, client and hooks do not. A site that
+    points its own name at a hub (DNS rebinding) shows up here under that name.
+    """
+    parsed = urlparse(origin)
+    name = (parsed.hostname or "").lower()
+    allowed = {h.strip().lower() for h in os.environ.get("SWARLO_ALLOWED_ORIGINS", "").split(",") if h.strip()}
+    if name and name in allowed:
+        return True
+    if parsed.netloc.lower() != host.lower():
+        return False
+    if name == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+class RequestGuard:
+    """Refuse foreign browser pages and oversized bodies before any route runs."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+
+        async def refuse(status: int, detail: str):
+            await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
+
+        try:
+            origin_ok = "origin" not in headers or _origin_allowed(headers["origin"], headers.get("host", ""))
+        except ValueError:
+            origin_ok = False
+        if not origin_ok:
+            return await refuse(403, "This browser origin is not allowed (see SWARLO_ALLOWED_ORIGINS)")
+        # /git/push checks the key first, then streams the body against its own limit.
+        if _GIT_PUSH_PATH_RE.match(scope["path"]):
+            return await self.app(scope, receive, send)
+
+        too_large = f"Request body is larger than {MAX_JSON_BODY_BYTES} bytes"
+        declared = headers.get("content-length", "")
+        if declared.isdecimal() and int(declared) > MAX_JSON_BODY_BYTES:
+            return await refuse(413, too_large)
+        body = bytearray()
+        more = True
+        while more:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body += message.get("body", b"")
+            if len(body) > MAX_JSON_BODY_BYTES:
+                return await refuse(413, too_large)
+            more = message.get("more_body", False)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(RequestGuard)
 
 _backend: SQLiteBackend | None = None
 _git_dag: GitDAG | None = None
@@ -503,6 +582,8 @@ async def register(body: RegisterRequest, request: Request):
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
+    except MemberNameTaken as exc:
+        raise HTTPException(409, str(exc)) from None
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Member already registered; use the current key to rotate credentials")
     return {"member_id": member.member_id, "api_key": api_key, "hub_id": member.hub_id}
@@ -1084,7 +1165,9 @@ async def detect_idle(hub_id: str, request: Request, idle_minutes: int = 15):
 class BriefingRequest(BaseModel):
     """Request for task-guided context filtering from the board."""
 
-    task: str  # what the agent is about to work on
+    # What the agent is about to work on. Capped because ranking cost grows
+    # with the square of its length.
+    task: str = Field(..., max_length=MAX_POST_CONTENT_LENGTH)
     limit: int = 15
     scorer: str = "tfidf"  # "tfidf" (default, Phase 2) or "regex" (v1 baseline)
 
@@ -1168,7 +1251,7 @@ async def get_briefing(hub_id: str, body: BriefingRequest, request: Request):
     # LOWEST-scored and returns everything else) — the opposite of "top N".
     scored = [(s, r) for s, r in zip(scores, rows) if s > 0]
     scored.sort(key=lambda x: -x[0])
-    top = scored[: max(1, body.limit)]
+    top = scored[: max(1, min(body.limit, 200))]
 
     return {
         "task": body.task,
@@ -1443,23 +1526,13 @@ async def create_reply(hub_id: str, post_id: str, body: ReplyRequest, request: R
 # ── Webhooks ───────────────────────────────────────────────
 
 _LOCALHOST = frozenset({"localhost", "127.0.0.1", "::1"})
-_LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-# Fail closed by default so direct ASGI deployment (`uvicorn swarlo.server:app`)
-# does not expose localhost webhooks unless `set_bind_host()` or env opts in.
-_server_bind_host: str = ""
-
-
-def set_bind_host(host: str) -> None:
-    """Record the server bind host to gate default localhost webhook allowance."""
-    global _server_bind_host
-    _server_bind_host = (host or "").strip().lower()
 
 
 def _allow_localhost_webhooks() -> bool:
-    env = os.environ.get("SWARLO_ALLOW_LOCALHOST_WEBHOOKS")
-    if env is not None:
-        return env.strip().lower() in ("1", "true", "yes", "on")
-    return _server_bind_host in _LOOPBACK_BIND_HOSTS
+    """Only an explicit setting allows these. A loopback bind address is no proof
+    that members are local, because a proxy or tunnel can sit in front."""
+    env = os.environ.get("SWARLO_ALLOW_LOCALHOST_WEBHOOKS", "")
+    return env.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _is_global_ip(raw_ip: str) -> bool:
@@ -1544,8 +1617,7 @@ def _is_safe_webhook_url(url: str, at_dispatch: bool = False) -> bool:
 
     Rules:
     - Invalid ports/schemes/userinfo are always rejected (at registration and dispatch).
-    - Localhost is allowed only when SWARLO_ALLOW_LOCALHOST_WEBHOOKS is enabled
-      or the server bind host was explicitly set to loopback via set_bind_host().
+    - Localhost is allowed only when SWARLO_ALLOW_LOCALHOST_WEBHOOKS is enabled.
     - External: must be HTTPS and resolve exclusively to globally-routable IPs.
     - at_dispatch=True: DNS must resolve (blocks rebinding attacks).
     """
@@ -2256,4 +2328,7 @@ async def git_diff(hub_id: str, hash_a: str, hash_b: str, request: Request):
     if not exists_a or not exists_b:
         raise HTTPException(404, "Commit not found")
     from fastapi.responses import PlainTextResponse
-    return PlainTextResponse(await asyncio.to_thread(dag.diff, hash_a, hash_b))
+    try:
+        return PlainTextResponse(await asyncio.to_thread(dag.diff, hash_a, hash_b))
+    except GitOutputTooLarge as exc:
+        raise HTTPException(413, str(exc)) from None

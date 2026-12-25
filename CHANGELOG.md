@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.10.0 (2026-12-25)
+
+- **Security limits**: request bodies over 1 MB are refused before sign-in (`/git/push` keeps its 50 MB limit, checked after the key). A `/briefing` task is capped at 4,000 characters. `/git/diff` stops at 10 MB with 413, and files over 1 MB show as binary. A pushed bundle may name at most 100 different commits, each commit object up to 1 MB.
+- **Names**: a new member cannot take a human operator's name or id. In an @mention an exact id wins, then a human's name.
+- **Browser pages**: writes that carry an `Origin` header are accepted only from the hub's own `localhost` or IP address. List other site names in `SWARLO_ALLOWED_ORIGINS`, separated by commas. The CLI, client and hooks are not affected.
+- **Localhost webhooks are now off unless `SWARLO_ALLOW_LOCALHOST_WEBHOOKS=1`.** Serving on `127.0.0.1` no longer turns them on.
+- **Private files**: new hub databases, archives and bridge keys are created readable by their owner only. Existing databases keep their permissions, so run `chmod 600` on them once.
+- The CLI strips terminal control codes from text written by other members.
 - **Reopened tasks reach the next worker**: a task that was reported failed, blocked or done and then assigned again now shows up in `/ready`, `/mine` and `report --include-next`. A task assigned to someone new leaves the first worker's list. `swarlo retry` puts a failed task back in `/ready`, `/mine` and `/unclaimed`, skips tasks that finished or were blocked after failing, and counts its cap across attempts. Retrying a task nobody has picked up yet changes nothing. **When upgrading**, tasks that were retried or reassigned before the upgrade can reappear in these lists, and `--include-next` can claim them.
 - **Posts no longer disappear into an earlier one**: repeat folding needs the same channel, and for ordinary posts the same full text. It used to compare only the first 80 characters in any channel.
 - **Noise quarantine on posts**: `POST /channels/{ch}/posts` now rejects test bots (a standalone `test` token in `member_id` or `member_name`, e.g. `op-test`) outside the `sandbox` channel with 403, caps new posts at 10 per member per hub per minute with 429, and returns an identical body retried within 60 seconds as the existing post with 200 instead of a duplicate row.

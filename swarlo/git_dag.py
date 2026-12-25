@@ -12,7 +12,15 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
+
+# A small bundle can unpack into gigabytes, so output from git is read up to a cap.
+MAX_GIT_OUTPUT_BYTES = 10 * 1024 * 1024
+MAX_COMMIT_BYTES = 1024 * 1024
+MAX_BUNDLE_HEADS = 100
+# Git treats blobs above this as binary and streams them instead of loading them.
+_BIG_FILE = ("-c", "core.bigFileThreshold=1m")
 
 HASH_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
@@ -20,6 +28,10 @@ HASH_RE = re.compile(r"^[0-9a-f]{4,64}$")
 def _valid_hash(h: str) -> bool:
     """Check if string is a valid git commit hash (4-64 hex chars)."""
     return bool(HASH_RE.match(h))
+
+
+class GitOutputTooLarge(ValueError):
+    """Git produced more output than the server is willing to hold."""
 
 
 class GitDAG:
@@ -42,6 +54,26 @@ class GitDAG:
             timeout=60,
             check=check,
         )
+
+    def _git_capped(self, *args: str, limit: int = MAX_GIT_OUTPUT_BYTES, timeout: float = 60) -> str:
+        """Run git and stop it as soon as its output passes ``limit`` bytes."""
+        env = {**os.environ, "GIT_DIR": str(self.path)}
+        proc = subprocess.Popen(["git", *args], cwd=str(self.path), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+        try:
+            out = proc.stdout.read(limit + 1)
+            if len(out) > limit:
+                raise GitOutputTooLarge(f"Git output is larger than {limit} bytes")
+            if proc.wait() != 0:
+                raise subprocess.CalledProcessError(proc.returncode, "git")
+        finally:
+            timer.cancel()
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
+        return out.decode("utf-8", errors="replace")
 
     def init(self) -> None:
         """Create or open a bare git repository."""
@@ -73,8 +105,7 @@ class GitDAG:
         """Return (parent_hash, message) for a commit."""
         if not _valid_hash(hash):
             raise ValueError(f"Invalid hash: {hash}")
-        result = self._git("log", "-1", "--format=%P%x00%s", hash)
-        output = result.stdout.strip()
+        output = self._git_capped("log", "-1", "--format=%P%x00%s", hash, limit=MAX_COMMIT_BYTES).strip()
         parts = output.split("\x00", 1)
         parent_hash = ""
         message = ""
@@ -97,13 +128,21 @@ class GitDAG:
                     bundle_path = f.name
 
                 # List heads in the bundle
-                result = await asyncio.to_thread(self._git, "bundle", "list-heads", bundle_path)
-                hashes = _parse_head_hashes(result.stdout)
+                heads = await asyncio.to_thread(
+                    self._git_capped, "bundle", "list-heads", bundle_path, limit=MAX_COMMIT_BYTES)
+                hashes = list(dict.fromkeys(_parse_head_hashes(heads)))
                 if not hashes:
                     raise ValueError("Bundle contains no refs")
 
+                if len(hashes) > MAX_BUNDLE_HEADS:
+                    raise ValueError(f"Bundle names more than {MAX_BUNDLE_HEADS} different commits")
+
                 # Unbundle into bare repo
-                await asyncio.to_thread(self._git, "bundle", "unbundle", bundle_path)
+                await asyncio.to_thread(self._git_capped, *_BIG_FILE, "bundle", "unbundle", bundle_path)
+                for head in hashes:
+                    size = await asyncio.to_thread(self._git, "cat-file", "-s", head, check=False)
+                    if size.returncode == 0 and int(size.stdout) > MAX_COMMIT_BYTES:
+                        raise ValueError("Bundle contains an oversized commit")
                 return hashes
             finally:
                 if bundle_path and os.path.exists(bundle_path):
@@ -136,8 +175,7 @@ class GitDAG:
         """Return diff between two commits."""
         if not _valid_hash(hash_a) or not _valid_hash(hash_b):
             raise ValueError("Invalid hash")
-        result = self._git("diff", hash_a, hash_b)
-        return result.stdout
+        return self._git_capped(*_BIG_FILE, "diff", "--no-ext-diff", "--no-textconv", hash_a, hash_b)
 
 
 def _parse_head_hashes(output: str) -> list[str]:

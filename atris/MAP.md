@@ -46,6 +46,7 @@ Last updated: 2026-12-25
 - `tests/test_briefing_scorers.py:1` — scorer unit tests: pure-Python scorer edge cases without a live server
 - `tests/test_integration.py:1` — e2e 3-agent server test: register, claim/report/conflict cycle, board state verification
 - `tests/test_coordination_loop.py:1` — e2e coordination lifecycle: 3 agents, task lifecycle, conflict handling
+- `tests/test_abuse_limits.py:1` — size limits, browser origins, copied names, code uploads, terminal codes, file permissions
 - `tests/test_reopened_tasks.py:1` — reassigned and retried tasks reach the next worker through ready, mine and unclaimed
 - `tests/test_repeat_fold.py:1` — repeat-post folding: same member + hub + channel + kind + full text within window bumps repeat_count (status and nudge compare the first 80 chars, numbers ignored)
 - `swarlo/sqlite_backend.py:904` — `_fold_repeat_post`: repeat fold check called from `create_post` (:881); any post without task_key (messages, nudges) except claims/results; digits ignored via `_fold_head`
