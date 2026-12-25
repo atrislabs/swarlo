@@ -140,13 +140,6 @@ class GitDAG:
         result = self._git("diff", hash_a, hash_b)
         return result.stdout
 
-    def show_file(self, commit_hash: str, file_path: str) -> str:
-        """Return contents of a file at a specific commit."""
-        if not _valid_hash(commit_hash):
-            raise ValueError(f"Invalid hash: {commit_hash}")
-        result = self._git("show", f"{commit_hash}:{file_path}")
-        return result.stdout
-
 
 def _parse_head_hashes(output: str) -> list[str]:
     """Extract commit hashes from git bundle list-heads output."""
