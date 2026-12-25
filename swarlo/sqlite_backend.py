@@ -14,7 +14,7 @@ import threading
 import unicodedata
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -51,6 +51,41 @@ _LIVE_ASSIGN_SQL = """(
           AND NOT (r.status = 'failed' AND COALESCE(r.retry_count, 0) > 0)
     )
 )"""
+
+
+def done_task_keys(conn: sqlite3.Connection, hub_id: str, task_keys: Iterable[str]) -> set[str]:
+    """The given task keys that are finished right now.
+
+    The latest word wins: a later failed or blocked report, or a new assignment,
+    reopens a task that was done. archived_done remembers results that the
+    pruner has moved out of the live database.
+    """
+    keys = list(dict.fromkeys(task_keys))
+    if not keys:
+        return set()
+    placeholders = ",".join("?" * len(keys))
+    archived = {
+        r[0]: r[1] for r in conn.execute(
+            f"SELECT task_key, done_at FROM archived_done WHERE hub_id = ? AND task_key IN ({placeholders})",
+            (hub_id, *keys),
+        )
+    }
+    done = set(archived)
+    for key, status, at in conn.execute(
+        "SELECT task_key, CASE WHEN kind = 'assign' THEN 'assigned' ELSE status END, created_at "
+        f"FROM posts WHERE hub_id = ? AND task_key IN ({placeholders}) "
+        "AND ((kind = 'assign' AND assignee_id IS NOT NULL) "
+        "OR (kind != 'claim' AND status IN ('done', 'failed', 'blocked'))) "
+        "ORDER BY created_at, rowid",
+        (hub_id, *keys),
+    ):
+        if at < archived.get(key, ""):
+            continue
+        if status == "done":
+            done.add(key)
+        else:
+            done.discard(key)
+    return done
 
 
 def closed_task_keys(conn: sqlite3.Connection, hub_id: str) -> set[str]:
@@ -153,6 +188,14 @@ CREATE TABLE IF NOT EXISTS delivery_receipts (
     request_hash TEXT NOT NULL,
     response_json TEXT NOT NULL,
     PRIMARY KEY (hub_id, member_id, member_created_at, delivery_key)
+);
+
+-- Finished tasks whose result post the pruner has archived.
+CREATE TABLE IF NOT EXISTS archived_done (
+    hub_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    done_at TEXT NOT NULL,
+    PRIMARY KEY (hub_id, task_key)
 );
 
 CREATE TABLE IF NOT EXISTS replies (
@@ -729,6 +772,32 @@ class SQLiteBackend(SwarloBackend):
                 pass
         return self._row_to_member(row)
 
+    def bump_last_seen(self, member: Member) -> None:
+        """Note that a member is connected, but never wait for the database.
+
+        This runs on every signed-in request. Waiting here for another
+        program's write would hold up the whole server, health check included.
+        """
+        if not self._write_lock.acquire(blocking=False):
+            return
+        conn = None
+        try:
+            conn = self.conn
+            conn.execute("PRAGMA busy_timeout=0")
+            with conn:
+                conn.execute(
+                    "UPDATE members SET last_seen = ? WHERE member_id = ? AND hub_id = ?",
+                    (_utcnow(), member.member_id, member.hub_id),
+                )
+        except Exception:
+            pass  # the next request tries again
+        finally:
+            try:
+                if conn is not None:
+                    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            finally:
+                self._write_lock.release()
+
     def resolve_mentions(self, hub_id: str, names: list[str]) -> list[str]:
         """Resolve @mention names to member_ids, ignoring case.
 
@@ -1196,9 +1265,14 @@ class SQLiteBackend(SwarloBackend):
                     "AND json_extract(metadata, '$.pending_assignee') = ?",
                     (hub_id, task_key, member.member_id),
                 ).fetchone()
+                # The reservation goes stale after 30 minutes; the assignment keeps its dependencies.
+                source = pending or conn.execute(
+                    f"SELECT a.depends_on FROM posts a WHERE a.hub_id = ? AND a.task_key = ? AND {_LIVE_ASSIGN_SQL}",
+                    (hub_id, task_key),
+                ).fetchone()
                 effective_deps = depends_on
-                if pending:
-                    effective_deps = list(dict.fromkeys((depends_on or []) + json.loads(pending["depends_on"] or "[]")))
+                if source and source["depends_on"]:
+                    effective_deps = list(dict.fromkeys((depends_on or []) + json.loads(source["depends_on"])))
 
                 # Cycle detection & dependency readiness inside the write transaction.
                 if effective_deps:
@@ -1208,13 +1282,7 @@ class SQLiteBackend(SwarloBackend):
                             claimed=False, conflict=True,
                             message=f"Dependency cycle detected: {' → '.join(cycle_path)}",
                         )
-                    placeholders = ",".join("?" * len(effective_deps))
-                    done_rows = conn.execute(
-                        f"SELECT DISTINCT task_key FROM posts "
-                        f"WHERE hub_id = ? AND task_key IN ({placeholders}) AND status = 'done'",
-                        (hub_id, *effective_deps),
-                    ).fetchall()
-                    done_set = {r["task_key"] for r in done_rows}
+                    done_set = done_task_keys(conn, hub_id, effective_deps)
                     blocked = [d for d in effective_deps if d not in done_set]
                     if blocked:
                         explained = self._explain_blocked_deps(hub_id, blocked)
@@ -1464,13 +1532,7 @@ class SQLiteBackend(SwarloBackend):
                     cycle_path = self._find_cycle(hub_id, task_key, pending_deps)
                     if cycle_path:
                         raise PermissionError(f"Dependency cycle detected: {' → '.join(cycle_path)}")
-                    placeholders = ",".join("?" * len(pending_deps))
-                    done_rows = conn.execute(
-                        f"SELECT DISTINCT task_key FROM posts "
-                        f"WHERE hub_id = ? AND task_key IN ({placeholders}) AND status = 'done'",
-                        (hub_id, *pending_deps),
-                    ).fetchall()
-                    done_set = {r["task_key"] for r in done_rows}
+                    done_set = done_task_keys(conn, hub_id, pending_deps)
                     blocked = [d for d in pending_deps if d not in done_set]
                     if blocked:
                         explained = self._explain_blocked_deps(hub_id, blocked)
@@ -1656,13 +1718,7 @@ class SQLiteBackend(SwarloBackend):
 
         done_set: set[str] = set()
         if deps_to_check:
-            placeholders = ",".join("?" * len(deps_to_check))
-            done_rows = self.conn.execute(
-                f"SELECT DISTINCT task_key FROM posts "
-                f"WHERE hub_id = ? AND task_key IN ({placeholders}) AND status = 'done'",
-                (hub_id, *deps_to_check),
-            ).fetchall()
-            done_set = {r["task_key"] for r in done_rows}
+            done_set = done_task_keys(self.conn, hub_id, deps_to_check)
 
         ready: list[Post] = []
         for row in rows:

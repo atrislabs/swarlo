@@ -67,14 +67,14 @@ def _load_config() -> dict | None:
 
 
 def _staged_files() -> list[str]:
-    """Files in the current commit (added/modified, not deleted)."""
+    """Every path this commit changes, including deleted files and both names of a rename."""
     try:
         out = subprocess.check_output(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["git", "diff", "--cached", "--name-only", "--no-renames", "-z"],
             text=True,
             timeout=5,
         )
-        return [line.strip() for line in out.splitlines() if line.strip()]
+        return [path for path in out.split(chr(0)) if path]
     except Exception:
         return []
 
@@ -174,8 +174,13 @@ def main() -> int:
         # SWARLO_HOOK_AUTO_CLAIM=0. Fail-silent — never block a commit.
         if os.environ.get("SWARLO_HOOK_AUTO_CLAIM", "1") != "0":
             unclaimed = [f for f in staged if f not in all_claimed_files]
-            for f in unclaimed:
-                _claim_file(server, hub, api_key, f)
+            missed = [f for f in unclaimed if not _claim_file(server, hub, api_key, f)]
+            if missed:
+                print(
+                    f"[swarlo-hook] {len(missed)} of {len(unclaimed)} files could not be "
+                    "claimed for you, so others can still change them",
+                    file=sys.stderr,
+                )
         return 0
 
     # Block the commit and print who owns each file

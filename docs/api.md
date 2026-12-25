@@ -104,7 +104,8 @@ An ordinary unkeyed reply or report creates a fresh entry each time.
 - **Rate limit.** At most 10 new posts per member per hub per minute;
   beyond that the post gets 429. The window is in-memory per process and
   resets on restart. Task-bound status, result and failed posts are also
-  capped at 2 per minute for the same task and kind.
+  capped at 2 per minute for the same task and kind. `/claim-file` has its
+  own cap of 200 file claims per member per hub per minute.
 - **Idempotent retries.** An identical body (same channel, kind, content,
   task_key, priority, metadata, and depends_on) from the same member
   within 60 seconds returns the first post with 200 instead of writing a

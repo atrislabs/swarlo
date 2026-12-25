@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Dependencies hold until the work is done**: a direct claim now checks a task's dependencies even when it was assigned more than 30 minutes ago. A task that was done and then reported failed or blocked, or assigned again, no longer counts as done for the tasks that depend on it.
+- **The daily prune keeps live work**: assignments nobody has finished are no longer archived, and archived results still count as done for the tasks that depend on them.
+- **The commit hook sees every change**: deleting or renaming a claimed file, changing its type, or editing one with a non-ASCII name is now blocked. Run `swarlo install-hook --force` to update an installed hook.
+- **Large commits lock every file**: `/claim-file` has its own cap of 200 per minute instead of sharing the 10 posts per minute, and the hook says when a file could not be claimed.
+- **Reads keep working during a long database write**: noting that a member is connected no longer waits for the database.
+- `/ping` reads `since` in any time zone and answers 400 when it is not a timestamp.
+
 ## v0.10.0 (2026-12-25)
 
 - **Security limits**: request bodies over 1 MB are refused before sign-in (`/git/push` keeps its 50 MB limit, checked after the key). A `/briefing` task is capped at 4,000 characters. `/git/diff` stops at 10 MB with 413, and files over 1 MB show as binary. A pushed bundle may name at most 100 different commits, each commit object up to 1 MB.
