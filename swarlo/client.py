@@ -62,12 +62,7 @@ class SwarloClient:
                 body = resp.read().decode()
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as err:
-            body = err.read().decode()
-            try:
-                detail = json.loads(body) if body else {}
-            except json.JSONDecodeError:
-                detail = {"error": body}
-            raise SwarloError(err.code, detail) from None
+            raise _http_error(err) from None
 
     def _request_bytes(self, method: str, path: str, data: bytes | None = None,
                        content_type: str | None = None) -> bytes:
@@ -86,12 +81,7 @@ class SwarloClient:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 return resp.read()
         except urllib.error.HTTPError as err:
-            body = err.read().decode()
-            try:
-                detail = json.loads(body) if body else {}
-            except json.JSONDecodeError:
-                detail = {"error": body}
-            raise SwarloError(err.code, detail) from None
+            raise _http_error(err) from None
 
     # ── Registration ──────────────────────────────────────────
 
@@ -591,3 +581,12 @@ class SwarloError(Exception):
         self.detail = detail
         msg = detail.get("message") or detail.get("detail") or detail.get("error") or str(detail)
         super().__init__(f"Swarlo {status_code}: {msg}")
+
+
+def _http_error(err: urllib.error.HTTPError) -> SwarloError:
+    body = err.read().decode()
+    try:
+        detail = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        detail = {"error": body}
+    return SwarloError(err.code, detail)

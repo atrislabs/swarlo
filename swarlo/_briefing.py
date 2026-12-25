@@ -145,7 +145,7 @@ def _tfidf_vec_fn(docs: list[list[str]], q_tokens: list[str]):
         dot = sum(a[k] * b[k] for k in common)
         return dot / (na * nb)
 
-    return vec, cosine, idf
+    return vec, cosine
 
 
 # ── v2: TF-IDF cosine (Phase 2) ───────────────────────────────────
@@ -160,7 +160,7 @@ def v2_tfidf(task: str, candidates: list[str]) -> list[float]:
     q_tokens = _tokenize(task)
     if not q_tokens:
         return [0.0] * len(candidates)
-    vec, cosine, _ = _tfidf_vec_fn(docs, q_tokens)
+    vec, cosine = _tfidf_vec_fn(docs, q_tokens)
     q_vec = vec(q_tokens)
     return [cosine(q_vec, vec(d)) for d in docs]
 
@@ -179,35 +179,17 @@ def v2_tfidf(task: str, candidates: list[str]) -> list[float]:
 #     q_new = α · q_original + β · centroid(top_k_docs)
 # We set α=1.0, β=0.5, k=3, exp_terms=5.
 
-def v3_prf_tfidf(
-    task: str,
-    candidates: list[str],
-    k_feedback: int = 3,
-    n_expand: int = 5,
-    beta: float = 0.5,
+def _expand_and_rescore(
+    docs: list[list[str]],
+    q_vec: dict[str, float],
+    pass1: list[float],
+    vec,
+    cosine,
+    k_feedback: int,
+    n_expand: int,
+    beta: float,
 ) -> list[float]:
-    """Two-pass TF-IDF with Rocchio pseudo-relevance feedback.
-
-    Pass 1: rank candidates with v2_tfidf's vectors.
-    Expand: take top k_feedback candidate tokens, pick the n_expand
-            highest-IDF terms NOT already in the query, add them to
-            the query vector at weight beta.
-    Pass 2: rescore with the expanded query vector.
-
-    Returns pass-2 scores, aligned with the input candidate order.
-    """
-    docs = [_tokenize(c) for c in candidates]
-    q_tokens = _tokenize(task)
-    if not q_tokens:
-        return [0.0] * len(candidates)
-    vec, cosine, idf = _tfidf_vec_fn(docs, q_tokens)
-
-    # ── Pass 1 ────────────────────────────────────────────────
-    q_vec = vec(q_tokens)
-    pass1 = [cosine(q_vec, vec(d)) for d in docs]
-    if not any(s > 0 for s in pass1):
-        return pass1  # nothing to expand from — bail out
-
+    """Expand the query from the pass-1 top-k, then rescore every doc (v3 and v4)."""
     # ── Expand query from pseudo-relevant top-k ───────────────
     # Only pool from docs that actually scored above zero. Pooling from
     # zero-score docs causes query drift — the canonical PRF failure
@@ -250,6 +232,38 @@ def v3_prf_tfidf(
 
     # ── Pass 2 ────────────────────────────────────────────────
     return [cosine(expanded, vec(d)) for d in docs]
+
+
+def v3_prf_tfidf(
+    task: str,
+    candidates: list[str],
+    k_feedback: int = 3,
+    n_expand: int = 5,
+    beta: float = 0.5,
+) -> list[float]:
+    """Two-pass TF-IDF with Rocchio pseudo-relevance feedback.
+
+    Pass 1: rank candidates with v2_tfidf's vectors.
+    Expand: take top k_feedback candidate tokens, pick the n_expand
+            highest-IDF terms NOT already in the query, add them to
+            the query vector at weight beta.
+    Pass 2: rescore with the expanded query vector.
+
+    Returns pass-2 scores, aligned with the input candidate order.
+    """
+    docs = [_tokenize(c) for c in candidates]
+    q_tokens = _tokenize(task)
+    if not q_tokens:
+        return [0.0] * len(candidates)
+    vec, cosine = _tfidf_vec_fn(docs, q_tokens)
+
+    # ── Pass 1 ────────────────────────────────────────────────
+    q_vec = vec(q_tokens)
+    pass1 = [cosine(q_vec, vec(d)) for d in docs]
+    if not any(s > 0 for s in pass1):
+        return pass1  # nothing to expand from — bail out
+
+    return _expand_and_rescore(docs, q_vec, pass1, vec, cosine, k_feedback, n_expand, beta)
 
 
 # ── v4: Gated PRF (Ouro "learned depth" analog) ────────────────────
@@ -303,7 +317,7 @@ def v4_prf_gated(
     q_tokens = _tokenize(task)
     if not q_tokens:
         return [0.0] * len(candidates)
-    vec, cosine, idf = _tfidf_vec_fn(docs, q_tokens)
+    vec, cosine = _tfidf_vec_fn(docs, q_tokens)
 
     q_vec = vec(q_tokens)
     pass1 = [cosine(q_vec, vec(d)) for d in docs]
@@ -324,34 +338,7 @@ def v4_prf_gated(
     if margin < tau_margin:
         return pass1  # no precision edge → pool would drift → stay at v2
 
-    # ── Expansion (same as v3, with the averaging + IDF fixes) ──
-    nonzero_idx = sorted(
-        (i for i in range(len(pass1)) if pass1[i] > 0),
-        key=lambda i: -pass1[i],
-    )
-    top_idx = nonzero_idx[:k_feedback]
-
-    centroid: dict[str, float] = {}
-    for i in top_idx:
-        for term, weight in vec(docs[i]).items():
-            centroid[term] = centroid.get(term, 0.0) + weight
-    k_actual = len(top_idx)
-    for term in list(centroid):
-        centroid[term] /= k_actual
-        if term in q_vec:
-            centroid.pop(term, None)
-
-    # Rank by centroid weight only — not centroid * idf (double-counts).
-    scored_terms = sorted(
-        centroid.items(),
-        key=lambda kv: -kv[1],
-    )[:n_expand]
-
-    expanded = dict(q_vec)
-    for term, weight in scored_terms:
-        expanded[term] = expanded.get(term, 0.0) + beta * weight
-
-    return [cosine(expanded, vec(d)) for d in docs]
+    return _expand_and_rescore(docs, q_vec, pass1, vec, cosine, k_feedback, n_expand, beta)
 
 
 # ── Dispatcher ────────────────────────────────────────────────────

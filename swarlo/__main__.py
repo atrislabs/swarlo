@@ -199,6 +199,15 @@ def _save_config(config: dict) -> None:
         f.write(data)
 
 
+def _error_payload(err: urllib.error.HTTPError) -> dict:
+    """The JSON detail an error response carries, or {'error': body} when it isn't JSON."""
+    body = err.read().decode()
+    try:
+        return json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        return {"error": body}
+
+
 def _request(method: str, url: str, payload: dict | None = None, api_key: str | None = None) -> tuple[int, dict]:
     headers = {}
     data = None
@@ -214,12 +223,7 @@ def _request(method: str, url: str, payload: dict | None = None, api_key: str | 
             body = resp.read().decode()
             return resp.status, json.loads(body) if body else {}
     except urllib.error.HTTPError as err:
-        body = err.read().decode()
-        try:
-            payload = json.loads(body) if body else {}
-        except json.JSONDecodeError:
-            payload = {"error": body}
-        return err.code, payload
+        return err.code, _error_payload(err)
 
 
 def _request_text(method: str, url: str, api_key: str | None = None) -> tuple[int, str | dict]:
@@ -234,12 +238,7 @@ def _request_text(method: str, url: str, api_key: str | None = None) -> tuple[in
         with urllib.request.urlopen(req) as resp:
             return resp.status, resp.read().decode()
     except urllib.error.HTTPError as err:
-        body = err.read().decode()
-        try:
-            payload = json.loads(body) if body else {}
-        except json.JSONDecodeError:
-            payload = {"error": body}
-        return err.code, payload
+        return err.code, _error_payload(err)
 
 
 def _request_bytes(
@@ -262,12 +261,7 @@ def _request_bytes(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as err:
-        body = err.read().decode()
-        try:
-            payload = json.loads(body) if body else {}
-        except json.JSONDecodeError:
-            payload = {"error": body}
-        return err.code, payload
+        return err.code, _error_payload(err)
 
 
 def _http_failure_message(label: str, status: int, body: dict, *, route: str | None = None) -> str:
@@ -319,6 +313,10 @@ def _bounded_limit(value: int, *, default: int = 20, maximum: int = 500) -> int:
     except (TypeError, ValueError):
         limit = default
     return max(1, min(limit, maximum))
+
+
+def _split_task_keys(value: str) -> list[str]:
+    return [key.strip() for key in value.split(",") if key.strip()]
 
 
 def _positive_float(value: str) -> float:
@@ -406,6 +404,17 @@ def _age_minutes(value: str | None, now: datetime) -> float | None:
     if not parsed:
         return None
     return max(0.0, (now - parsed).total_seconds() / 60)
+
+
+def _generated_at_problem(generated_at: object, max_age_min: float | None) -> str | None:
+    if max_age_min is None:
+        return None
+    generated = _parse_timestamp(generated_at if isinstance(generated_at, str) else None)
+    if generated is None:
+        return "generated_at is not a valid timestamp"
+    if (datetime.now(UTC) - generated).total_seconds() > max_age_min * 60:
+        return f"generated_at is older than {max_age_min:g} minutes"
+    return None
 
 
 def _short_age(value: str | None, now: datetime) -> str:
@@ -1050,6 +1059,27 @@ def _run_speed_check(
     return 0
 
 
+STRICT_SPEED_VERIFY = {
+    "require_ok": True,
+    "require_indexes": True,
+    "require_schema_version": True,
+    "require_package_version": True,
+    "require_runtime": True,
+    "require_platform": True,
+    "require_planner": True,
+    "require_planner_paths": True,
+    "require_latency": True,
+    "require_latency_consistency": True,
+    "require_elapsed": True,
+    "require_live_data": True,
+    "require_live_data_consistency": True,
+    "require_db_metadata": True,
+    "require_row_counts": True,
+    "require_row_minimums": True,
+    "require_row_minimum_consistency": True,
+}
+
+
 def _run_speed_verify(
     report_path: str,
     *,
@@ -1150,27 +1180,11 @@ def _run_speed_verify(
         print(f"speed-check report failed: {path}")
         print(f"  platform is not {platform.platform()}")
         return 1
-    generated_at = payload.get("generated_at")
-    generated_dt: datetime | None = None
-    if max_age_min is not None:
-        if isinstance(generated_at, str):
-            try:
-                generated_dt = datetime.fromisoformat(
-                    generated_at.replace("Z", "+00:00")
-                )
-            except ValueError:
-                generated_dt = None
-        if generated_dt is None:
-            print(f"speed-check report failed: {path}")
-            print("  generated_at is not a valid timestamp")
-            return 1
-        if generated_dt.tzinfo is None:
-            generated_dt = generated_dt.replace(tzinfo=UTC)
-        age_seconds = (datetime.now(UTC) - generated_dt.astimezone(UTC)).total_seconds()
-        if age_seconds > max_age_min * 60:
-            print(f"speed-check report failed: {path}")
-            print(f"  generated_at is older than {max_age_min:g} minutes")
-            return 1
+    age_problem = _generated_at_problem(payload.get("generated_at"), max_age_min)
+    if age_problem:
+        print(f"speed-check report failed: {path}")
+        print(f"  {age_problem}")
+        return 1
     planner = payload.get("planner")
     planner_required_ok = isinstance(planner, dict) and planner.get("required_ok") is True
     if require_planner and not planner_required_ok:
@@ -1406,27 +1420,11 @@ def _run_speed_proof_summary_verify(
             f"{SPEED_CHECK_REPORT_SCHEMA_VERSION}"
         )
         return 1
-    generated_at = payload.get("generated_at")
-    generated_dt: datetime | None = None
-    if max_age_min is not None:
-        if isinstance(generated_at, str):
-            try:
-                generated_dt = datetime.fromisoformat(
-                    generated_at.replace("Z", "+00:00")
-                )
-            except ValueError:
-                generated_dt = None
-        if generated_dt is None:
-            print(f"speed-proof summary failed: {path}")
-            print("  generated_at is not a valid timestamp")
-            return 1
-        if generated_dt.tzinfo is None:
-            generated_dt = generated_dt.replace(tzinfo=UTC)
-        age_seconds = (datetime.now(UTC) - generated_dt.astimezone(UTC)).total_seconds()
-        if age_seconds > max_age_min * 60:
-            print(f"speed-proof summary failed: {path}")
-            print(f"  generated_at is older than {max_age_min:g} minutes")
-            return 1
+    age_problem = _generated_at_problem(payload.get("generated_at"), max_age_min)
+    if age_problem:
+        print(f"speed-proof summary failed: {path}")
+        print(f"  {age_problem}")
+        return 1
     if require_strict_live:
         gates = payload.get("gates")
         expected_gates = {
@@ -1534,24 +1532,8 @@ def _run_speed_proof_summary_verify(
         if require_strict_live:
             report_verify_code = _run_speed_verify(
                 str(report_file),
-                require_ok=True,
-                require_indexes=True,
-                require_schema_version=True,
-                require_package_version=True,
-                require_runtime=True,
-                require_platform=True,
                 max_age_min=max_age_min,
-                require_planner=True,
-                require_planner_paths=True,
-                require_latency=True,
-                require_latency_consistency=True,
-                require_elapsed=True,
-                require_live_data=True,
-                require_live_data_consistency=True,
-                require_db_metadata=True,
-                require_row_counts=True,
-                require_row_minimums=True,
-                require_row_minimum_consistency=True,
+                **STRICT_SPEED_VERIFY,
             )
             if report_verify_code != 0:
                 print(f"speed-proof summary failed: {path}")
@@ -2527,24 +2509,8 @@ fi
                 with stdout_context:
                     verify_code = _run_speed_verify(
                         args.output,
-                        require_ok=True,
-                        require_indexes=True,
-                        require_schema_version=True,
-                        require_package_version=True,
-                        require_runtime=True,
-                        require_platform=True,
                         max_age_min=args.max_age_min,
-                        require_planner=True,
-                        require_planner_paths=True,
-                        require_latency=True,
-                        require_latency_consistency=True,
-                        require_elapsed=True,
-                        require_live_data=True,
-                        require_live_data_consistency=True,
-                        require_db_metadata=True,
-                        require_row_counts=True,
-                        require_row_minimums=True,
-                        require_row_minimum_consistency=True,
+                        **STRICT_SPEED_VERIFY,
                     )
             except SystemExit as exc:
                 if not (args.json or args.summary_output):
@@ -2760,9 +2726,7 @@ fi
         if args.priority:
             payload["priority"] = int(args.priority)
         if args.depends_on:
-            payload["depends_on"] = [
-                d.strip() for d in args.depends_on.split(",") if d.strip()
-            ]
+            payload["depends_on"] = _split_task_keys(args.depends_on)
         status, body = _request(
             "POST",
             f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/{channel}/posts",
@@ -2783,9 +2747,7 @@ fi
         if runtime.get("member_id"):
             payload["member_id"] = runtime["member_id"]
         if args.depends_on:
-            payload["depends_on"] = [
-                d.strip() for d in args.depends_on.split(",") if d.strip()
-            ]
+            payload["depends_on"] = _split_task_keys(args.depends_on)
         status, body = _request(
             "POST",
             f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/{channel}/claim",
@@ -2855,9 +2817,7 @@ fi
         if args.priority:
             payload["priority"] = args.priority
         if args.depends_on:
-            payload["depends_on"] = [
-                d.strip() for d in args.depends_on.split(",") if d.strip()
-            ]
+            payload["depends_on"] = _split_task_keys(args.depends_on)
         status, body = _request(
             "POST",
             f"{runtime['server'].rstrip('/')}/api/{runtime['hub']}/channels/{channel}/assign",
