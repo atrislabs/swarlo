@@ -294,7 +294,7 @@ class TestBug2AuthOracleBoundsAndSSRF:
         })
         assert resp.status_code == 400
 
-    def test_webhook_blocks_localhost_when_env_disabled_or_non_loopback_bind(self, client, monkeypatch):
+    def test_webhook_blocks_localhost_when_env_disabled_or_unset(self, client, monkeypatch):
         from swarlo import server
 
         monkeypatch.setenv("SWARLO_ALLOW_LOCALHOST_WEBHOOKS", "0")
@@ -313,15 +313,10 @@ class TestBug2AuthOracleBoundsAndSSRF:
             })
             assert resp.status_code == 400
 
-        # Non-loopback bind blocks localhost by default when env unset
+        # Localhost stays blocked by default when env is unset
         monkeypatch.delenv("SWARLO_ALLOW_LOCALHOST_WEBHOOKS", raising=False)
-        prev_host = server._server_bind_host
-        server.set_bind_host("0.0.0.0")
-        try:
-            assert not _is_safe_webhook_url("http://127.0.0.1:8080/hook")
-            assert not _is_safe_webhook_url("http://localhost:8080/hook")
-        finally:
-            server.set_bind_host(prev_host)
+        assert not _is_safe_webhook_url("http://127.0.0.1:8080/hook")
+        assert not _is_safe_webhook_url("http://localhost:8080/hook")
 
     def test_webhook_dispatch_disables_redirects_and_uses_async_dns(self, fresh_env, monkeypatch):
         from swarlo import server
@@ -1061,8 +1056,8 @@ class TestAuditHardeningFixes:
         asyncio.run(server._dispatch_webhooks("pin-hub", post))
         assert post_calls == []
 
-    def test_default_asgi_bind_host_fails_closed_for_localhost_webhooks(self, client, monkeypatch):
-        """Item 3: Direct ASGI import leaves _server_bind_host='' and blocks localhost webhooks by default."""
+    def test_localhost_webhooks_fail_closed_by_default(self, client, monkeypatch):
+        """Item 3: localhost webhooks stay blocked until the setting allows them."""
         from swarlo import server
 
         # Verify fresh import default in a clean subprocess without SWARLO_ALLOW_LOCALHOST_WEBHOOKS
@@ -1073,7 +1068,6 @@ class TestAuditHardeningFixes:
                 "-c",
                 (
                     "from swarlo import server; "
-                    "assert server._server_bind_host == '', repr(server._server_bind_host); "
                     "assert not server._is_safe_webhook_url('http://127.0.0.1:8080/hook'); "
                     "assert not server._is_safe_webhook_url('http://localhost:8080/hook')"
                 ),
@@ -1086,19 +1080,14 @@ class TestAuditHardeningFixes:
 
         # Verify HTTP /api/register rejects localhost webhook under default fail-closed state
         monkeypatch.delenv("SWARLO_ALLOW_LOCALHOST_WEBHOOKS", raising=False)
-        prev_host = server._server_bind_host
-        server.set_bind_host("")
-        try:
-            resp = client.post("/api/register", json={
-                "hub_id": "asgi-fail-closed",
-                "member_id": "u1",
-                "webhook_url": "http://127.0.0.1:9000/hook",
-            })
-            assert resp.status_code == 400
-            server.set_bind_host("127.0.0.1")
-            assert _is_safe_webhook_url("http://127.0.0.1:9000/hook")
-        finally:
-            server.set_bind_host(prev_host)
+        resp = client.post("/api/register", json={
+            "hub_id": "asgi-fail-closed",
+            "member_id": "u1",
+            "webhook_url": "http://127.0.0.1:9000/hook",
+        })
+        assert resp.status_code == 400
+        monkeypatch.setenv("SWARLO_ALLOW_LOCALHOST_WEBHOOKS", "1")
+        assert _is_safe_webhook_url("http://127.0.0.1:9000/hook")
 
     def test_webhook_blocks_6to4_teredo_ipv6_and_userinfo(self, monkeypatch):
         """Item 4: Reject 6to4/Teredo IPv6 SSRF bypasses and URL userinfo."""

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import platform
+import re
 import sqlite3
 import sys
 import time
@@ -199,13 +200,28 @@ def _save_config(config: dict) -> None:
         f.write(data)
 
 
+# Control codes can rewrite the terminal, and bidi marks can reorder what it shows.
+_UNSAFE_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _printable(value):
+    """Drop terminal control codes from text that other members wrote."""
+    if isinstance(value, str):
+        return _UNSAFE_TEXT.sub("", value)
+    if isinstance(value, list):
+        return [_printable(v) for v in value]
+    if isinstance(value, dict):
+        return {_printable(k): _printable(v) for k, v in value.items()}
+    return value
+
+
 def _error_payload(err: urllib.error.HTTPError) -> dict:
     """The JSON detail an error response carries, or {'error': body} when it isn't JSON."""
     body = err.read().decode()
     try:
-        return json.loads(body) if body else {}
+        return _printable(json.loads(body)) if body else {}
     except json.JSONDecodeError:
-        return {"error": body}
+        return {"error": _printable(body)}
 
 
 def _request(method: str, url: str, payload: dict | None = None, api_key: str | None = None) -> tuple[int, dict]:
@@ -221,7 +237,7 @@ def _request(method: str, url: str, payload: dict | None = None, api_key: str | 
     try:
         with urllib.request.urlopen(req) as resp:
             body = resp.read().decode()
-            return resp.status, json.loads(body) if body else {}
+            return resp.status, _printable(json.loads(body)) if body else {}
     except urllib.error.HTTPError as err:
         return err.code, _error_payload(err)
 
@@ -432,7 +448,7 @@ def _short_age(value: str | None, now: datetime) -> str:
 
 
 def _clip_text(value: str | None, width: int = 100) -> str:
-    text = " ".join(str(value or "").split())
+    text = _printable(" ".join(str(value or "").split()))
     if len(text) <= width:
         return text
     return text[: width - 3].rstrip() + "..."
@@ -764,6 +780,7 @@ def _build_tower_state(
 
 
 def _print_tower(state: dict) -> None:
+    state = _printable(state)
     counts = state["counts"]
     proof = state["proof"]
     print("Swarlo Tower")
@@ -2643,10 +2660,9 @@ fi
         import uvicorn
         from .sqlite_backend import SQLiteBackend
         from .git_dag import GitDAG
-        from .server import app, set_backend, set_bind_host, set_dag
+        from .server import app, set_backend, set_dag
 
         set_backend(SQLiteBackend(args.db))
-        set_bind_host(args.host)
         dag = GitDAG(args.git_dir)
         dag.init()
         set_dag(dag)
@@ -3123,6 +3139,8 @@ fi
         if status != 200:
             _raise_http_failure("Diff", status, body, route="/api/{hub}/git/diff/{a}/{b}")
         text = body if isinstance(body, str) else str(body)
+        if sys.stdout.isatty():  # keep a saved patch byte for byte
+            text = _printable(text)
         if text.strip():
             print(text, end="" if text.endswith("\n") else "\n")
         else:

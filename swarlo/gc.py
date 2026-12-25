@@ -87,6 +87,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .sqlite_backend import create_private
+
 _TABLES = ("posts", "replies")
 _MONTH_RE = re.compile(r"\d{4}-\d{2}")
 
@@ -151,6 +153,7 @@ def archive_posts(db_path, archive_dir, hub: str, days: int = 30) -> dict[Path, 
             path = archive_dir / f"{safe_hub}-{month}.db"
             # Guard against path traversal or symlink escape before ATTACH DATABASE.
             path.resolve().relative_to(archive_dir.resolve())
+            create_private(path)
             conn.execute("ATTACH DATABASE ? AS arc", (str(path),))
             try:
                 conn.execute("DROP TABLE IF EXISTS temp.gc_ids")

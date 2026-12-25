@@ -194,8 +194,10 @@ class CampaignBridge:
             )
             key = client.join(member, member_type="agent", name=member)
             self.home.mkdir(parents=True, exist_ok=True)
-            key_path.write_text(key)
-            key_path.chmod(0o600)
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                key_path.chmod(0o600)
+                f.write(key)
         self._clients[member] = client
         return client
 

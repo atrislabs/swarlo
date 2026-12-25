@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
 import time
 import threading
+import unicodedata
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable
@@ -242,6 +244,26 @@ def _post_display_id(kind: str, post_id: str | None) -> str | None:
     return _short_display_id(prefix, post_id)
 
 
+def create_private(path: str | Path) -> None:
+    """Create a missing file readable only by its owner. An existing file is left alone.
+
+    SQLite gives a database's -wal and -shm files the same permissions.
+    """
+    try:
+        os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
+
+
+def _name_key(name: str | None) -> str:
+    """Fold a member name so look-alike spellings of the same name compare equal."""
+    return " ".join(unicodedata.normalize("NFKC", name or "").casefold().split())
+
+
+class MemberNameTaken(ValueError):
+    """A new member asked for a name or id that belongs to a human operator."""
+
+
 class SQLiteBackend(SwarloBackend):
     """Swarlo backed by a local SQLite database."""
 
@@ -276,6 +298,8 @@ class SQLiteBackend(SwarloBackend):
             except Exception:
                 pass
 
+        if self.db_path and self.db_path != ":memory:":
+            create_private(self.db_path)
         conn = sqlite3.connect(
             self.db_path,
             check_same_thread=False,
@@ -607,6 +631,14 @@ class SQLiteBackend(SwarloBackend):
             # callers with a valid invite still get 409 without consuming the invite.
             if self.get_member(member.hub_id, member.member_id):
                 raise sqlite3.IntegrityError("Member already registered")
+            if require_authority:
+                wanted = {_name_key(member.member_id), _name_key(member.member_name)}
+                for row in conn.execute(
+                    "SELECT member_id, member_name FROM members WHERE hub_id = ? AND member_type = 'human'",
+                    (member.hub_id,),
+                ):
+                    if wanted & {_name_key(row["member_id"]), _name_key(row["member_name"])}:
+                        raise MemberNameTaken("That name belongs to a human operator in this hub")
             if consumed_invite_hash is not None:
                 conn.execute("DELETE FROM hub_invites WHERE token_hash = ?", (consumed_invite_hash,))
             stored_key = _hash_api_key(api_key) if api_key else api_key
@@ -698,23 +730,28 @@ class SQLiteBackend(SwarloBackend):
         return self._row_to_member(row)
 
     def resolve_mentions(self, hub_id: str, names: list[str]) -> list[str]:
-        """Resolve @mention names to member_ids. Case-insensitive match on member_name or member_id."""
+        """Resolve @mention names to member_ids, ignoring case.
+
+        An id wins over a display name, and a human's name over an agent's, so
+        nobody can collect another member's mentions by copying their name.
+        """
         if not names:
             return []
         lowered_names = [name.lower() for name in names]
         unique_lowered = list(dict.fromkeys(lowered_names))
         placeholders = ",".join("?" for _ in unique_lowered)
         rows = self.conn.execute(
-            f"SELECT member_id, member_name FROM members "
+            f"SELECT member_id, member_name, member_type FROM members "
             f"WHERE hub_id = ? AND (LOWER(member_name) IN ({placeholders}) "
-            f"OR LOWER(member_id) IN ({placeholders}))",
+            f"OR LOWER(member_id) IN ({placeholders})) ORDER BY member_type != 'human', created_at",
             (hub_id, *unique_lowered, *unique_lowered),
         ).fetchall()
         by_lookup: dict[str, str] = {}
         for row in rows:
+            by_lookup.setdefault(row["member_id"].lower(), row["member_id"])
+        for row in rows:
             if row["member_name"]:
                 by_lookup.setdefault(row["member_name"].lower(), row["member_id"])
-            by_lookup.setdefault(row["member_id"].lower(), row["member_id"])
 
         resolved = []
         for name in names:
