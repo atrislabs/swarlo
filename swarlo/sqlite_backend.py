@@ -32,6 +32,53 @@ _HASHED_API_KEY_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _AUTHORITATIVE_DEP_SQL = "((kind = 'claim' AND status IS NOT NULL) OR (kind = 'assign' AND assignee_id IS NOT NULL))"
 
 
+# An assignment (aliased a) is live until a newer assignment of the same task
+# replaces it or a later report closes it. A retried failure closes nothing.
+# The unary + keeps SQLite on the (hub_id, task_key) index; without it the planner
+# can pick a kind or date index and scan the whole hub per assignment.
+_LIVE_ASSIGN_SQL = """(
+    a.kind = 'assign'
+    AND NOT EXISTS (
+        SELECT 1 FROM posts n WHERE n.hub_id = a.hub_id AND n.task_key = a.task_key
+          AND +n.kind = 'assign' AND +n.assignee_id IS NOT NULL
+          AND (+n.created_at, n.rowid) > (a.created_at, a.rowid)
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM posts r WHERE r.hub_id = a.hub_id AND r.task_key = a.task_key
+          AND +r.kind != 'claim' AND +r.status IN ('done', 'failed', 'blocked')
+          AND +r.created_at >= a.created_at
+          AND NOT (r.status = 'failed' AND COALESCE(r.retry_count, 0) > 0)
+    )
+)"""
+
+
+def closed_task_keys(conn: sqlite3.Connection, hub_id: str) -> set[str]:
+    """Task keys with a terminal report, minus failures re-queued by retry.
+
+    Also reads old, unmigrated databases (the control tower opens them read-only).
+    """
+    closed = {
+        r[0] for r in conn.execute(
+            "SELECT DISTINCT task_key FROM posts WHERE hub_id = ? AND task_key IS NOT NULL "
+            "AND status IN ('done', 'failed', 'blocked')",
+            (hub_id,),
+        )
+    }
+    if "retry_count" not in {r[1] for r in conn.execute("PRAGMA table_info(posts)")}:
+        return closed
+    requeued = {
+        r[0] for r in conn.execute(
+            "SELECT p.task_key FROM posts p WHERE p.hub_id = ? AND p.task_key IS NOT NULL "
+            "AND p.kind != 'claim' AND p.status = 'failed' AND p.retry_count > 0 "
+            "AND NOT EXISTS (SELECT 1 FROM posts q WHERE q.hub_id = p.hub_id AND q.task_key = p.task_key "
+            "AND +q.kind != 'claim' AND +q.status IN ('done', 'failed', 'blocked') "
+            "AND (+q.created_at, q.rowid) > (p.created_at, p.rowid))",
+            (hub_id,),
+        )
+    }
+    return closed - requeued
+
+
 def _hash_api_key(api_key: str) -> str:
     return f"{API_KEY_HASH_PREFIX}{hashlib.sha256(api_key.encode('utf-8')).hexdigest()}"
 # A repeat from the same member, in the same channel and kind, inside the window
@@ -926,50 +973,45 @@ class SQLiteBackend(SwarloBackend):
         return None
 
     async def retry_failed(self, hub_id: str, max_retries: int = 3) -> list[str]:
-        """Re-queue failed tasks that haven't exceeded max_retries. Returns retried task_keys."""
+        """Re-queue tasks whose latest report is a failure. Returns retried task_keys.
+
+        The bumped retry_count on that report marks the task as open again for
+        /ready, /mine and /unclaimed. Retries add up across attempts and start
+        over once the task is done, so a task that keeps failing hits the cap.
+        """
         await self.force_expire_claims(hub_id, stale_minutes=30)
-        rows = self.conn.execute(
-            "SELECT post_id, task_key, channel, member_id, member_name, member_type, content, priority, retry_count "
-            "FROM posts WHERE hub_id = ? AND kind IN ('failed', 'result') AND status = 'failed' "
-            "AND retry_count < ? ORDER BY priority DESC, created_at ASC",
-            (hub_id, max_retries),
-        ).fetchall()
-
-        candidate_keys = {
-            r["task_key"]
-            for r in rows
-            if r["task_key"]
-        }
-        open_claim_keys: set[str] = set()
-        if candidate_keys:
-            placeholders = ",".join("?" * len(candidate_keys))
-            claim_rows = self.conn.execute(
-                f"SELECT DISTINCT task_key FROM posts "
-                f"WHERE hub_id = ? AND kind = 'claim' AND status = 'open' "
-                f"AND task_key IN ({placeholders})",
-                (hub_id, *candidate_keys),
+        conn = self.conn
+        with self._write(conn, immediate=True):
+            rows = conn.execute(
+                "SELECT post_id, task_key, status, priority, created_at, COALESCE(retry_count, 0) AS retries "
+                "FROM posts WHERE hub_id = ? AND kind != 'claim' "
+                "AND status IN ('done', 'failed', 'blocked') AND task_key IN ("
+                "  SELECT task_key FROM posts WHERE hub_id = ? AND status = 'failed' AND task_key IS NOT NULL"
+                ") ORDER BY created_at, rowid",
+                (hub_id, hub_id),
             ).fetchall()
-            open_claim_keys = {r["task_key"] for r in claim_rows}
-
-        retried = []
-        update_ids = []
-        for r in rows:
-            task_key = r["task_key"]
-            if not task_key:
-                continue
-            if task_key in open_claim_keys:
-                continue
-            update_ids.append(r["post_id"])
-            retried.append(task_key)
-
-        if update_ids:
-            conn = self.conn
-            with self._write(conn):
-                conn.executemany(
-                    "UPDATE posts SET retry_count = retry_count + 1 WHERE post_id = ?",
-                    [(pid,) for pid in update_ids],
+            latest: dict[str, sqlite3.Row] = {}
+            spent: dict[str, int] = {}
+            for r in rows:
+                key = r["task_key"]
+                latest[key] = r
+                spent[key] = 0 if r["status"] == "done" else spent.get(key, 0) + r["retries"]
+            claimed = {
+                r["task_key"] for r in conn.execute(
+                    "SELECT task_key FROM posts WHERE hub_id = ? AND kind = 'claim' AND status = 'open'",
+                    (hub_id,),
                 )
-        return retried
+            }
+            retry = [
+                r for key, r in latest.items()
+                if r["status"] == "failed" and spent[key] < max_retries and key not in claimed
+            ]
+            retry.sort(key=lambda r: (-(r["priority"] or 0), r["created_at"]))
+            conn.executemany(
+                "UPDATE posts SET retry_count = COALESCE(retry_count, 0) + 1 WHERE post_id = ?",
+                [(r["post_id"],) for r in retry],
+            )
+        return [r["task_key"] for r in retry]
 
     async def reply(self, hub_id: str, member: Member, post_id: str, content: str) -> Reply:
         from .types import validate_post_content
@@ -1557,7 +1599,7 @@ class SQLiteBackend(SwarloBackend):
         A task is "ready" iff:
           - It's assigned to this member (assignee_id = member_id)
           - It's kind='assign'
-          - It has NOT yet been reported as done/failed/blocked
+          - No newer assignment or report has closed it (see _LIVE_ASSIGN_SQL)
           - Every task_key in its depends_on array is directly done
 
         Transitive readiness across a dep chain resolves naturally via
@@ -1570,18 +1612,11 @@ class SQLiteBackend(SwarloBackend):
         complexity (O(candidates + deps)) without the round-trip explosion
         the previous N+1 implementation had.
         """
-        # Query 1: my candidate assignments (not yet done/failed/blocked)
+        # Query 1: my candidate assignments
         rows = self.conn.execute(
-            """
-            SELECT * FROM posts
-            WHERE hub_id = ? AND assignee_id = ? AND kind = 'assign'
-              AND task_key NOT IN (
-                  SELECT task_key FROM posts
-                  WHERE hub_id = ? AND task_key IS NOT NULL
-                    AND status IN ('done', 'failed', 'blocked')
-              )
-            """,
-            (hub_id, member_id, hub_id),
+            "SELECT * FROM posts a WHERE a.hub_id = ? AND a.assignee_id = ? "
+            f"AND a.task_key IS NOT NULL AND {_LIVE_ASSIGN_SQL}",
+            (hub_id, member_id),
         ).fetchall()
 
         deps_to_check: set[str] = set()
@@ -1788,42 +1823,18 @@ class SQLiteBackend(SwarloBackend):
 
         Includes:
         - Their own open claims (assignee_id = member_id, kind = claim, status = open)
-        - Non-terminal assignments addressed to them (assignee_id = member_id, kind = assign)
+        - Live assignments addressed to them (see _LIVE_ASSIGN_SQL)
 
         Replaces the "grep channels for your name" antipattern. This is the
         single source of truth for "what's mine?".
         """
         rows = self.conn.execute(
-            "SELECT * FROM posts WHERE hub_id = ? AND assignee_id = ? "
-            "AND ("
-            "  (kind = 'claim' AND status = 'open') "
-            "  OR kind = 'assign'"
-            ") "
-            "ORDER BY created_at DESC",
+            "SELECT * FROM posts a WHERE a.hub_id = ? AND a.assignee_id = ? "
+            f"AND ((a.kind = 'claim' AND a.status = 'open') OR {_LIVE_ASSIGN_SQL}) "
+            "ORDER BY a.created_at DESC",
             (hub_id, member_id),
         ).fetchall()
-
-        assigned_task_keys = {
-            r["task_key"]
-            for r in rows
-            if r["kind"] == "assign" and r["task_key"]
-        }
-        terminal_task_keys: set[str] = set()
-        if assigned_task_keys:
-            placeholders = ",".join("?" * len(assigned_task_keys))
-            terminal_rows = self.conn.execute(
-                f"SELECT DISTINCT task_key FROM posts "
-                f"WHERE hub_id = ? AND task_key IN ({placeholders}) "
-                f"AND status IN ('done', 'failed', 'blocked')",
-                (hub_id, *assigned_task_keys),
-            ).fetchall()
-            terminal_task_keys = {r["task_key"] for r in terminal_rows}
-
-        return [
-            self._row_to_post(r)
-            for r in rows
-            if r["kind"] != "assign" or r["task_key"] not in terminal_task_keys
-        ]
+        return [self._row_to_post(r) for r in rows]
 
     async def get_open_claims(self, hub_id: str, channel: str | None = None,
                               task_key: str | None = None) -> list[Post]:

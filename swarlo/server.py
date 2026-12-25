@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from . import gc
 from .backend import DeliveryAuthorizationExpired, DeliveryConflict
-from .sqlite_backend import SQLiteBackend
+from .sqlite_backend import SQLiteBackend, closed_task_keys
 from .git_dag import GitDAG
 from .types import MAX_TASK_KEY_LENGTH, Member
 
@@ -2052,7 +2052,7 @@ def _list_unclaimed_tasks(
     limit: int = 20,
     channel: str | None = None,
 ) -> list[dict]:
-    """Message tasks with no open claim and no terminal report/status."""
+    """Message tasks with no open claim that no report has closed."""
     open_claim_keys = {
         row["task_key"]
         for row in be.conn.execute(
@@ -2062,15 +2062,7 @@ def _list_unclaimed_tasks(
         ).fetchall()
         if row["task_key"]
     }
-    terminal_keys = {
-        row["task_key"]
-        for row in be.conn.execute(
-            "SELECT DISTINCT task_key FROM posts WHERE hub_id = ? AND task_key IS NOT NULL "
-            "AND task_key NOT LIKE 'file:%' AND status IN ('done', 'failed', 'blocked')",
-            (hub_id,),
-        ).fetchall()
-        if row["task_key"]
-    }
+    terminal_keys = closed_task_keys(be.conn, hub_id)
     params: list = [hub_id]
     channel_sql = ""
     if channel:
