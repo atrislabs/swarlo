@@ -1,10 +1,12 @@
 # MAP.md
 
-Last updated: 2026-07-11
+Last updated: 2026-12-25
 
 ## Core
 
-- `README.md:1` — protocol overview, CLI usage, API, and design notes
+- `README.md:1`: what it is, install, quick start, how the code fits together
+- `docs/access.md:1`: members, keys, invites, first human operator
+- `docs/api.md:1`: every HTTP route, claim and retry rules, posting limits, post kinds
 - `pyproject.toml:1` — package metadata, console entrypoint, runtime deps
 - `swarlo/__init__.py:1` — package root, exports `SwarloClient`, `SwarloError`, and core types (`Member`, `Post`, `Reply`, `ClaimResult`, `extract_mentions`)
 - `swarlo/__main__.py:1` — CLI surface: board (read/post/claim/report/assign/touch/mine/ready/claim-next/unclaimed/handoff/briefing/summary), swarm (members/channels/liveness/idle/suggest/expire/retry/remove/prune), score (score/score-history/xp/mechanics/tower), git DAG (commits/show/children/leaves/lineage/diff), files (claim-file/file-claims), threads (reply/replies), ops (serve/join/replay/ping/init/install-hook/doctor/speed-*)
@@ -22,7 +24,7 @@ Last updated: 2026-07-11
 
 - `swarlo/server.py:1` — FastAPI app: register, health, channels, posts, claim, claim-file, file-claims, assign, report, touch, ping, ready, mine, idle, briefing, liveness, expire, retry, claims, replay, summary, replies, suggest, members, prune, score, git push/fetch/commits/commits/{hash}/commits/{hash}/children/leaves/lineage/diff
 - `swarlo/git_dag.py:1` — git bundle / DAG layer: `init`, `commit_exists`, `get_commit_info`, `unbundle`, `create_bundle`, `diff`
-- `swarlo/gc.py:1` — the whole pruner in one module: `archive_posts` (:98, old posts + replies → `<hub>-<YYYY-MM>.db`, never open claims), `rotate_logs` (:167, copy-truncate `*.log` over cap), `keep_backups` (:188, newest 3 `atris.db.backup*`), `record_run` (:212, append to `~/.swarlo/prune.jsonl`), `start_schedule` (:278, asyncio task, trigger `schedule`, resumes from last scheduled run)
+- `swarlo/gc.py:1` — the whole pruner in one module: `archive_posts` (:129, old posts + replies → `<hub>-<YYYY-MM>.db`, never open claims), `rotate_logs` (:246, copy-truncate `*.log` over cap), `keep_backups` (:270, newest 3 `atris.db.backup*`), `record_run` (:340, append to `~/.swarlo/prune.jsonl`), `start_schedule` (:406, asyncio task, trigger `schedule`, resumes from last scheduled run)
 
 ## Scripts & Examples
 
@@ -46,7 +48,7 @@ Last updated: 2026-07-11
 - `tests/test_coordination_loop.py:1` — e2e coordination lifecycle: 3 agents, task lifecycle, conflict handling
 - `tests/test_reopened_tasks.py:1` — reassigned and retried tasks reach the next worker through ready, mine and unclaimed
 - `tests/test_repeat_fold.py:1` — repeat-post folding: same member + hub + channel + kind + full text within window bumps repeat_count (status and nudge compare the first 80 chars, numbers ignored)
-- `swarlo/sqlite_backend.py:512` — `_fold_repeat_post`: repeat fold check called from `create_post` (:469); any post without task_key (messages, nudges) except claims/results; digits ignored via `_fold_head`
+- `swarlo/sqlite_backend.py:904` — `_fold_repeat_post`: repeat fold check called from `create_post` (:881); any post without task_key (messages, nudges) except claims/results; digits ignored via `_fold_head`
 
 ## Atris Layer
 
