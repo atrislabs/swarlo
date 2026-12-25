@@ -57,12 +57,22 @@ class TestRepeatFold:
         assert post.to_dict()["repeat_count"] == 4
 
     @pytest.mark.asyncio
-    async def test_matches_on_first_80_chars(self, backend, member_a):
+    async def test_same_opening_different_ending_keeps_both(self, backend, member_a):
         head = "x" * 80
-        first = await backend.create_post("hub-1", member_a, "general", head + " tail one")
-        second = await backend.create_post("hub-1", member_a, "general", head + " tail two")
-        assert second.post_id == first.post_id
-        assert second.content == first.content  # earlier post is returned unchanged
+        await backend.create_post("hub-1", member_a, "general", head + " safe to run")
+        second = await backend.create_post("hub-1", member_a, "general", head + " do not run")
+        assert second.content == head + " do not run"
+        posts = await backend.read_channel("hub-1", "general")
+        assert {p.content for p in posts} == {head + " safe to run", head + " do not run"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["message", "status"])
+    async def test_other_channel_does_not_fold(self, backend, member_a, kind):
+        await backend.create_post("hub-1", member_a, "general", "deploy is starting", kind=kind)
+        second = await backend.create_post("hub-1", member_a, "ops", "deploy is starting", kind=kind)
+        assert second.channel == "ops"
+        [post] = await backend.read_channel("hub-1", "ops")
+        assert post.content == "deploy is starting"
 
     @pytest.mark.asyncio
     async def test_different_prefix_inserts(self, backend, member_a):

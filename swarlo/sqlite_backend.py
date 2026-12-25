@@ -34,9 +34,9 @@ _AUTHORITATIVE_DEP_SQL = "((kind = 'claim' AND status IS NOT NULL) OR (kind = 'a
 
 def _hash_api_key(api_key: str) -> str:
     return f"{API_KEY_HASH_PREFIX}{hashlib.sha256(api_key.encode('utf-8')).hexdigest()}"
-# Same member + same hub + same kind + same first N chars (numbers ignored)
-# inside the window folds into the earlier post (repeat_count bump) instead
-# of a new row. Matches how the Real Coordination judge counts repeats.
+# A repeat from the same member, in the same channel and kind, inside the window
+# folds into the earlier post (repeat_count bump) instead of adding a row.
+# Status posts compare their first N chars; everything else compares all of it.
 REPEAT_FOLD_PREFIX_CHARS = 80
 REPEAT_FOLD_WINDOW_HOURS = 24
 # Coordination state: these stay distinct rows even without a task_key.
@@ -832,7 +832,7 @@ class SQLiteBackend(SwarloBackend):
                 cycle_path = self._find_cycle(hub_id, task_key, depends_on)
                 if cycle_path:
                     raise ValueError(f"Dependency cycle detected: {' → '.join(cycle_path)}")
-            folded = self._fold_repeat_post(hub_id, member, content, kind, task_key, now)
+            folded = self._fold_repeat_post(hub_id, member, channel, content, kind, task_key, now)
             if folded is not None:
                 if warning:
                     folded.warning = warning
@@ -855,8 +855,8 @@ class SQLiteBackend(SwarloBackend):
             display_id=post_display_id, warning=warning,
         )
 
-    def _fold_repeat_post(self, hub_id: str, member: Member, content: str,
-                          kind: str, task_key: str | None, now: str) -> Post | None:
+    def _fold_repeat_post(self, hub_id: str, member: Member, channel: str,
+                          content: str, kind: str, task_key: str | None, now: str) -> Post | None:
         """Bump and return an earlier repeat post, or None to insert.
 
         Every post without a task_key folds (messages, orchestrator nudges,
@@ -871,13 +871,13 @@ class SQLiteBackend(SwarloBackend):
         if kind in REPEAT_FOLD_NUMBERS_KINDS:
             match, head = "fold_head(content) = ?", _fold_head(content)
         else:
-            match, head = f"substr(content, 1, {REPEAT_FOLD_PREFIX_CHARS}) = ?", (content or "")[:REPEAT_FOLD_PREFIX_CHARS]
+            match, head = "content = ?", content
         conn = self.conn
         row = conn.execute(
-            "SELECT * FROM posts WHERE hub_id = ? AND member_id = ? AND kind = ? "
+            "SELECT * FROM posts WHERE hub_id = ? AND member_id = ? AND channel = ? AND kind = ? "
             f"AND task_key IS NULL AND created_at >= ? AND {match} "
             "ORDER BY created_at DESC LIMIT 1",
-            (hub_id, member.member_id, kind, cutoff, head),
+            (hub_id, member.member_id, channel, kind, cutoff, head),
         ).fetchone()
         if row is None:
             return None
